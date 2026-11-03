@@ -1,3 +1,5 @@
+@file:Suppress("UsePropertyAccessSyntax")
+
 package com.example.backgroundkiller
 
 import android.content.Context
@@ -26,6 +28,11 @@ fun FpsBoostScreen(onBack: () -> Unit) {
 
     val sharedPref = context.getSharedPreferences("FpsPrefs", Context.MODE_PRIVATE)
     var isBoostEnabled by remember { mutableStateOf(sharedPref.getBoolean("fps_boost", false)) }
+
+    // ১. মেইন অ্যাপে ফিরে এলে শেয়ার্ড প্রেফারেন্স থেকে লেটেস্ট ভ্যালু নিয়ে আসবে
+    LaunchedEffect(Unit) {
+        isBoostEnabled = sharedPref.getBoolean("fps_boost", false)
+    }
 
     fun isRootAvailable(): Boolean {
         return try {

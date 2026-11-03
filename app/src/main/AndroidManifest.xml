@@ -22,7 +22,7 @@
 
     <application
         android:allowBackup="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher" 
         android:label="Background Killer"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
@@ -46,16 +46,9 @@
         </activity>
 
         <service android:name=".KillerService" android:exported="false" android:foregroundServiceType="specialUse" />
-        <service android:name=".CrosshairService" android:exported="false" />
+        <service android:name=".CrosshairService" android:exported="false" android:foregroundServiceType="specialUse" />
+        <service android:name=".CrosshairMoverService" android:exported="false" android:foregroundServiceType="specialUse" />
+        <service android:name=".ToolboxService" android:exported="false" />
         
-        <!-- নতুন VPN সার্ভিস -->
-        <service
-            android:name=".AppControlVpnService"
-            android:permission="android.permission.BIND_VPN_SERVICE"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
     </application>
 </manifest>

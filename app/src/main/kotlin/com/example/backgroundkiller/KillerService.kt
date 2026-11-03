@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
@@ -33,10 +34,18 @@ class KillerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // STOP অ্যাকশন হ্যান্ডেল করা
+        if (intent?.action == "STOP") {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         val notification = createNotification()
         startForeground(NOTIFICATION_ID, notification)
 
+        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("killer_running", true).apply()
         LogManager.addLog("> Boost Engine Online.")
+        
         startKillerLoop()
 
         return START_STICKY
@@ -61,8 +70,7 @@ class KillerService : Service() {
                     Log.e("KillerService", "Error: ${e.message}")
                 }
 
-                // টাইমার ৩০ সেকেন্ড (30000 মিলিসেকেন্ড) করা হলো
-                delay(30000) 
+                delay(30000) // ৩০ সেকেন্ড পর পর চেক করবে
             }
         }
     }
@@ -143,6 +151,8 @@ class KillerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("killer_running", false).apply()
         serviceScope.cancel()
+        LogManager.addLog("> Boost Engine Offline.")
     }
 }

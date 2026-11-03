@@ -1,8 +1,10 @@
+@file:Suppress("DEPRECATION")
+
 package com.example.backgroundkiller
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
-import android.app.usage.UsageStats
-import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -11,122 +13,151 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import androidx.core.app.NotificationCompat
 
 class CrosshairService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var crosshairView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
 
     private var posXPercent = 0.5f
     private var posYPercent = 0.5f
 
+    private val CHANNEL_ID = "CrosshairChannel"
+
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("crosshair_running", true).apply()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // ১. STOP অ্যাকশন আসলে সরাসরি সার্ভিস বন্ধ করে দেব (startForeground কল করব না)
+        if (intent?.action == "STOP") {
+            removeCrosshairView()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        
+        // ২. নতুন করে চালু করার সময় তবেই ফোরগ্রাউন্ড সার্ভিস শুরু করব
+        createNotificationChannel()
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Global Aim Active")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .build()
+        startForeground(1, notification)
+        
+        removeCrosshairView()
         
         val sharedPref = getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
         posXPercent = sharedPref.getFloat("pos_x_pct", 0.5f)
         posYPercent = sharedPref.getFloat("pos_y_pct", 0.5f)
         
         createCrosshairView()
-        startMonitoringApps()
+        
+        return START_NOT_STICKY
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(CHANNEL_ID, "Aim Overlay", NotificationManager.IMPORTANCE_LOW)
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun removeCrosshairView() {
+        crosshairView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (e: Exception) {
+            } finally {
+                crosshairView = null
+            }
+        }
     }
 
     private fun createCrosshairView() {
         val sharedPref = getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
         val outerColor = sharedPref.getInt("outer_color", android.graphics.Color.WHITE)
         val shape = sharedPref.getInt("shape", 0)
+        val crosshairSize = sharedPref.getFloat("crosshair_size", 1.0f)
+        val crosshairOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f)
 
         crosshairView = object : View(this) {
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
                 
-                // শ্যাডোর জন্য পেইন্ট (কালো)
+                val alpha = (crosshairOpacity * 255).toInt()
                 val shadowPaint = Paint().apply {
                     color = android.graphics.Color.BLACK
+                    this.alpha = (alpha * 0.6).toInt()
                     style = Paint.Style.STROKE
-                    strokeWidth = 6f // শ্যাডো স্ট্রোক
+                    strokeWidth = 6f * crosshairSize
                     strokeCap = Paint.Cap.ROUND
                     isAntiAlias = true
-                    alpha = 150
                 }
 
-                // মূল কালার পেইন্ট
                 val outlinePaint = Paint().apply {
                     color = outerColor
+                    this.alpha = alpha
                     style = Paint.Style.STROKE
-                    strokeWidth = 3f // মূল স্ট্রোক
+                    strokeWidth = 3f * crosshairSize
                     strokeCap = Paint.Cap.ROUND
                     isAntiAlias = true
                 }
 
                 val cx = width / 2f
                 val cy = height / 2f
-                val r = 8f // ছোট রেডিয়াস
+                val r = 8f * crosshairSize
                 val path = Path()
-
-                // ছোট লাইনের মাপ (PUBG স্টাইল)
-                val gap = 4f
-                val len = 10f
+                val gap = 4f * crosshairSize
+                val len = 10f * crosshairSize
 
                 when (shape) {
-                    0 -> { // PLUS (PUBG স্টাইল)
-                        // ১. শ্যাডো আঁকা
+                    0 -> {
                         canvas.drawLine(cx, cy - gap - len, cx, cy - gap, shadowPaint)
                         canvas.drawLine(cx, cy + gap, cx, cy + gap + len, shadowPaint)
                         canvas.drawLine(cx - gap - len, cy, cx - gap, cy, shadowPaint)
                         canvas.drawLine(cx + gap, cy, cx + gap + len, cy, shadowPaint)
 
-                        // ২. আসল কালার আঁকা
                         canvas.drawLine(cx, cy - gap - len, cx, cy - gap, outlinePaint)
                         canvas.drawLine(cx, cy + gap, cx, cy + gap + len, outlinePaint)
                         canvas.drawLine(cx - gap - len, cy, cx - gap, cy, outlinePaint)
                         canvas.drawLine(cx + gap, cy, cx + gap + len, cy, outlinePaint)
                     }
-                    1 -> { // CIRCLE
+                    1 -> {
                         canvas.drawCircle(cx, cy, r, shadowPaint)
                         canvas.drawCircle(cx, cy, r, outlinePaint)
                     }
-                    2 -> { // TRIANGLE
+                    2 -> {
                         path.moveTo(cx, cy - r); path.lineTo(cx + r, cy + r); path.lineTo(cx - r, cy + r); path.close()
                         canvas.drawPath(path, shadowPaint)
                         canvas.drawPath(path, outlinePaint)
                     }
-                    3 -> { // SQUARE
+                    3 -> {
                         path.moveTo(cx - r, cy - r); path.lineTo(cx + r, cy - r)
                         path.lineTo(cx + r, cy + r); path.lineTo(cx - r, cy + r); path.close()
                         canvas.drawPath(path, shadowPaint)
                         canvas.drawPath(path, outlinePaint)
                     }
-                    4 -> { // DOT
-                        val fillPaint = Paint().apply { color = outerColor; style = Paint.Style.FILL; isAntiAlias = true }
-                        val shadowFill = Paint().apply { color = android.graphics.Color.BLACK; style = Paint.Style.FILL; isAntiAlias = true; alpha = 150 }
+                    4 -> {
+                        val fillPaint = Paint().apply { color = outerColor; this.alpha = alpha; style = Paint.Style.FILL; isAntiAlias = true }
+                        val shadowFill = Paint().apply { color = android.graphics.Color.BLACK; this.alpha = (alpha * 0.6).toInt(); style = Paint.Style.FILL; isAntiAlias = true }
                         canvas.drawCircle(cx, cy, r/1.5f, shadowFill)
                         canvas.drawCircle(cx, cy, r/2, fillPaint)
                     }
                 }
             }
-        }.apply {
-            visibility = View.GONE
-        }
+        }.apply { visibility = View.VISIBLE }
 
-        // ভিউ সাইজ ছোট করে ৮০x৮০ করা হলো
         layoutParams = WindowManager.LayoutParams(
-            80, 80, 
+            150, 150,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
@@ -135,21 +166,20 @@ class CrosshairService : Service() {
             updatePosition(this)
         }
 
-        windowManager.addView(crosshairView, layoutParams)
+        try {
+            windowManager.addView(crosshairView, layoutParams)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
     }
 
     private fun updatePosition(params: WindowManager.LayoutParams) {
         val screenWidth = resources.displayMetrics.widthPixels
         val screenHeight = resources.displayMetrics.heightPixels
-
-        // ভিউয়ের সাইজ ৮০, তাই অর্ধেক (৪০) বিয়োগ করতে হবে সেন্টারে রাখার জন্য
-        params.x = (screenWidth * posXPercent).toInt() - 40
-        params.y = (screenHeight * posYPercent).toInt() - 40
-
+        params.x = (screenWidth * posXPercent).toInt() - 75
+        params.y = (screenHeight * posYPercent).toInt() - 75
         crosshairView?.let {
-            if (it.isAttachedToWindow) {
-                windowManager.updateViewLayout(it, params)
-            }
+            if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
         }
     }
 
@@ -158,45 +188,16 @@ class CrosshairService : Service() {
         layoutParams?.let { updatePosition(it) }
     }
 
-    private fun startMonitoringApps() {
-        serviceScope.launch {
-            while (true) {
-                val currentApp = getForegroundApp(this@CrosshairService)
-                val sharedPref = getSharedPreferences("AimAppsPrefs", Context.MODE_PRIVATE)
-                val aimApps: Set<String> = sharedPref.getStringSet("aim_apps", HashSet()) ?: HashSet()
-
-                val shouldShow = currentApp != null && aimApps.contains(currentApp)
-
-                Handler(Looper.getMainLooper()).post {
-                    crosshairView?.visibility = if (shouldShow) View.VISIBLE else View.GONE
-                }
-                delay(1000)
-            }
-        }
-    }
-
-    private fun getForegroundApp(context: Context): String? {
-        val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-        val time = System.currentTimeMillis()
-        val stats = usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, time - 1000 * 10, time)
-        
-        if (stats.isNullOrEmpty()) return null
-
-        var recentApp: UsageStats? = null
-        for (stat in stats) {
-            val lastUsed = recentApp?.lastTimeUsed ?: 0L
-            if (stat.lastTimeUsed > lastUsed) {
-                recentApp = stat
-            }
-        }
-        return recentApp?.packageName
-    }
-
     override fun onDestroy() {
         super.onDestroy()
-        serviceScope.cancel()
-        crosshairView?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
-        crosshairView = null
+        removeCrosshairView()
+        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("crosshair_running", false).apply()
+        
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            stopForeground(true)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

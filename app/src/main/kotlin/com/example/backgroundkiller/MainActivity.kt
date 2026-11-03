@@ -1,5 +1,6 @@
 package com.example.backgroundkiller
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -41,6 +42,18 @@ class MainActivity : ComponentActivity() {
         setContent { MainApp() }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // মেইন অ্যাপে ফিরে এলে সব ফ্লোটিং সার্ভিস বন্ধ করার কমান্ড পাঠানো হলো
+        val stopIntent = Intent(this, CrosshairService::class.java).apply { action = "STOP" }
+        startService(stopIntent)
+        
+        val stopMoverIntent = Intent(this, CrosshairMoverService::class.java).apply { action = "STOP" }
+        startService(stopMoverIntent)
+        
+        stopService(Intent(this, ToolboxService::class.java))
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         Shizuku.removeRequestPermissionResultListener(permissionResultListener)
@@ -49,8 +62,10 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MainApp() {
-    var currentScreen by remember { mutableStateOf("main") }
     val context = LocalContext.current
+    var currentScreen by remember { 
+        mutableStateOf((context as Activity).intent.getStringExtra("OPEN_SCREEN") ?: "main") 
+    }
 
     var showUpdateDialog by remember { mutableStateOf(false) }
     var newVersion by remember { mutableStateOf("") }
@@ -68,7 +83,7 @@ fun MainApp() {
         AlertDialog(
             onDismissRequest = { showUpdateDialog = false },
             title = { Text(text = "🚀 New Update Available!", color = Color(0xFF39FF14), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-            text = { Text(text = "Version $newVersion is now available on GitHub. Please update to get the latest features.", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 14.sp) },
+            text = { Text(text = "Version $newVersion is now available on GitHub.", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 14.sp) },
             confirmButton = {
                 Button(onClick = {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
@@ -94,8 +109,7 @@ fun MainApp() {
             onNavigateToFps = { currentScreen = "fps" }
         )
         "selector" -> AppSelectorScreen(onBack = { currentScreen = "main" })
-        "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "main" }, onNavigateToAimApps = { currentScreen = "aim_apps" })
-        "aim_apps" -> AimAppSelectorScreen(onBack = { currentScreen = "crosshair" })
+        "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "main" }) // onNavigateToAimApps বাদ গেছে
         "fps" -> FpsBoostScreen(onBack = { currentScreen = "main" })
     }
 }
@@ -118,6 +132,7 @@ fun MainTerminalScreen(
     val neonYellow = Color(0xFFFFFF00)
 
     var isConnected by remember { mutableStateOf(false) }
+    var isToolboxRunning by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(LogManager.logs.size) {
@@ -127,7 +142,6 @@ fun MainTerminalScreen(
     Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(12.dp)) {
         Text("BACKGROUND KILLER", color = neonGreen, fontFamily = FontFamily.Monospace, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp, bottom = 10.dp))
 
-        // রো ১ (শিজুকু, অ্যাপস, এইম)
         Row(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Button(onClick = {
                 if (Shizuku.isPreV11() || Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
@@ -148,8 +162,7 @@ fun MainTerminalScreen(
             }
         }
 
-        // রো ২ (এফপিএস, স্টার্ট, স্টপ)
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Button(onClick = { onNavigateToFps() }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonYellow, RoundedCornerShape(6.dp)).background(Color(0xFF1A1A00), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
                 Text("FPS BOOST", color = neonYellow, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
             }
@@ -165,6 +178,27 @@ fun MainTerminalScreen(
                 LogManager.addLog("> Terminating Boost Engine.")
             }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonRed, RoundedCornerShape(6.dp)).background(Color(0xFF1A0000), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
                 Text("STOP", color = neonRed, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            }
+        }
+
+        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Button(
+                onClick = {
+                    if (isToolboxRunning) {
+                        context.stopService(Intent(context, ToolboxService::class.java))
+                        isToolboxRunning = false
+                        LogManager.addLog("> Toolbox Stopped.")
+                    } else {
+                        context.startService(Intent(context, ToolboxService::class.java))
+                        isToolboxRunning = true
+                        LogManager.addLog("> Toolbox Started.")
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = if (isToolboxRunning) neonRed else neonCyan),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.fillMaxWidth().height(45.dp)
+            ) {
+                Text(if (isToolboxRunning) "STOP SIDE TOOLBOX" else "START SIDE TOOLBOX", color = Color.Black, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
 
