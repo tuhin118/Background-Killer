@@ -7,13 +7,16 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -27,8 +30,26 @@ class CrosshairService : Service() {
 
     private var posXPercent = 0.5f
     private var posYPercent = 0.5f
+    
+    // লাইভ আপডেটের জন্য মেম্বার ভেরিয়েবল
+    private var crosshairSize = 1.0f
+    private var crosshairOpacity = 1.0f
+    private var outerColor = android.graphics.Color.WHITE
+    private var shape = 0
 
     private val CHANNEL_ID = "CrosshairChannel"
+
+    // SharedPreferences লিসেনার
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, _ ->
+        crosshairSize = prefs.getFloat("crosshair_size", 1.0f)
+        crosshairOpacity = prefs.getFloat("crosshair_opacity", 1.0f)
+        outerColor = prefs.getInt("outer_color", android.graphics.Color.WHITE)
+        shape = prefs.getInt("shape", 0)
+        
+        Handler(Looper.getMainLooper()).post {
+            crosshairView?.invalidate() // আঁকা আপডেট করবে
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -37,14 +58,12 @@ class CrosshairService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // ১. STOP অ্যাকশন আসলে সরাসরি সার্ভিস বন্ধ করে দেব (startForeground কল করব না)
         if (intent?.action == "STOP") {
             removeCrosshairView()
             stopSelf()
             return START_NOT_STICKY
         }
         
-        // ২. নতুন করে চালু করার সময় তবেই ফোরগ্রাউন্ড সার্ভিস শুরু করব
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Global Aim Active")
@@ -52,11 +71,19 @@ class CrosshairService : Service() {
             .build()
         startForeground(1, notification)
         
+        // আগের ভিউ সরিয়ে নতুন তৈরি
         removeCrosshairView()
         
         val sharedPref = getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
         posXPercent = sharedPref.getFloat("pos_x_pct", 0.5f)
         posYPercent = sharedPref.getFloat("pos_y_pct", 0.5f)
+        crosshairSize = sharedPref.getFloat("crosshair_size", 1.0f)
+        crosshairOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f)
+        outerColor = sharedPref.getInt("outer_color", android.graphics.Color.WHITE)
+        shape = sharedPref.getInt("shape", 0)
+        
+        // লিসেনার রেজিস্টার
+        sharedPref.registerOnSharedPreferenceChangeListener(prefsListener)
         
         createCrosshairView()
         
@@ -83,12 +110,6 @@ class CrosshairService : Service() {
     }
 
     private fun createCrosshairView() {
-        val sharedPref = getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
-        val outerColor = sharedPref.getInt("outer_color", android.graphics.Color.WHITE)
-        val shape = sharedPref.getInt("shape", 0)
-        val crosshairSize = sharedPref.getFloat("crosshair_size", 1.0f)
-        val crosshairOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f)
-
         crosshairView = object : View(this) {
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
@@ -191,6 +212,7 @@ class CrosshairService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         removeCrosshairView()
+        getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(prefsListener)
         getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("crosshair_running", false).apply()
         
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

@@ -35,6 +35,8 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val bgColor = Color(0xFF0A0A0A)
     val neonGreen = Color(0xFF39FF14)
+    val textColor = Color(0xFFAAAAAA)
+    val neonRed = Color(0xFFFF3131)
     
     val sharedPref = context.getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
     
@@ -42,28 +44,25 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
     var posYPercent by remember { mutableStateOf(sharedPref.getFloat("pos_y_pct", 0.5f)) }
     var outerColor by remember { mutableStateOf(sharedPref.getInt("outer_color", AndroidColor.WHITE)) }
     var selectedShape by remember { mutableStateOf(sharedPref.getInt("shape", 0)) }
-    
     var crosshairSize by remember { mutableStateOf(sharedPref.getFloat("crosshair_size", 1.0f)) } 
     var crosshairOpacity by remember { mutableStateOf(sharedPref.getFloat("crosshair_opacity", 1.0f)) }
 
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
-    Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(16.dp)) {
-        // শুধু BACK বাটন
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 15.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(12.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("< BACK", color = Color(0xFF00FFFF), fontFamily = FontFamily.Monospace, fontSize = 14.sp, modifier = Modifier.clickable { onBack() })
             Text("AIM CUSTOMIZER", color = neonGreen, fontFamily = FontFamily.Monospace, fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
 
-        // সাইজ স্লাইডার
+        Text("⚠️ Global aim may cause lag on low-end phones.", color = neonRed, fontFamily = FontFamily.Monospace, fontSize = 10.sp, modifier = Modifier.padding(bottom = 10.dp))
+
         Text("Size: ${(crosshairSize * 100).toInt()}%", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
         Slider(value = crosshairSize, onValueChange = { crosshairSize = it }, valueRange = 0.5f..2.0f)
 
-        // অপাসিটি স্লাইডার
         Text("Opacity: ${(crosshairOpacity * 100).toInt()}%", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
         Slider(value = crosshairOpacity, onValueChange = { crosshairOpacity = it }, valueRange = 0.2f..1.0f)
 
-        // কালার সিলেকশন
         Text("Color:", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp, bottom = 5.dp))
         Row(modifier = Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             val colors = listOf(AndroidColor.GREEN, AndroidColor.RED, AndroidColor.CYAN, AndroidColor.WHITE, AndroidColor.BLACK)
@@ -74,7 +73,6 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        // শেইপ সিলেকশন
         Text("Shape:", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(bottom = 5.dp))
         Row(modifier = Modifier.fillMaxWidth().padding(bottom = 15.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val shapes = listOf("+", "O", "△", "□")
@@ -89,7 +87,6 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        // প্রিভিউ এরিয়া
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -176,18 +173,20 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                     .putFloat("crosshair_opacity", crosshairOpacity)
                     .apply()
                 
-                // গ্লোবাল এইম সার্ভিস চালু করা হলো
                 val stopIntent = Intent(context, CrosshairService::class.java).apply { action = "STOP" }
                 context.startService(stopIntent)
-                context.startService(Intent(context, CrosshairService::class.java))
                 
+                val startIntent = Intent(context, CrosshairService::class.java)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) context.startForegroundService(startIntent) else context.startService(startIntent)
+                
+                LogManager.addLog("> Aim Settings Saved & Applied")
                 onBack()
             },
-            modifier = Modifier.fillMaxWidth().height(50.dp),
+            modifier = Modifier.fillMaxWidth().height(45.dp),
             colors = ButtonDefaults.buttonColors(containerColor = neonGreen),
             shape = RoundedCornerShape(8.dp)
         ) {
-            Text("SAVE & START GLOBAL AIM", color = Color.Black, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            Text("SAVE & START GLOBAL AIM", color = Color.Black, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
         }
     }
 }

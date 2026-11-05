@@ -1,5 +1,6 @@
 package com.example.backgroundkiller
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -7,15 +8,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
@@ -44,14 +47,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // মেইন অ্যাপে ফিরে এলে সব ফ্লোটিং সার্ভিস বন্ধ করার কমান্ড পাঠানো হলো
         val stopIntent = Intent(this, CrosshairService::class.java).apply { action = "STOP" }
         startService(stopIntent)
-        
         val stopMoverIntent = Intent(this, CrosshairMoverService::class.java).apply { action = "STOP" }
         startService(stopMoverIntent)
-        
-        stopService(Intent(this, ToolboxService::class.java))
     }
 
     override fun onDestroy() {
@@ -64,14 +63,34 @@ class MainActivity : ComponentActivity() {
 fun MainApp() {
     val context = LocalContext.current
     var currentScreen by remember { 
-        mutableStateOf((context as Activity).intent.getStringExtra("OPEN_SCREEN") ?: "main") 
+        mutableStateOf((context as Activity).intent.getStringExtra("OPEN_SCREEN") ?: "dashboard") 
     }
 
+    val cardColor = Color(0xFF151515)
+    val neonGreen = Color(0xFF39FF14)
+    
     var showUpdateDialog by remember { mutableStateOf(false) }
     var newVersion by remember { mutableStateOf("") }
     var downloadUrl by remember { mutableStateOf("") }
 
+    // 🔔 নোটিফিকেশন পারমিশন লঞ্চার (Android 13+)
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            LogManager.addLog("> Notification permission granted.")
+        } else {
+            LogManager.addLog("> Notification permission denied. Some features may not work.")
+        }
+    }
+
     LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
         UpdateChecker.checkForUpdate(context) { version, url ->
             newVersion = version
             downloadUrl = url
@@ -79,143 +98,244 @@ fun MainApp() {
         }
     }
 
+    // 📱 ফোনের সিস্টেম ব্যাক বাটন হ্যান্ডলার
+    // currentScreen যদি "dashboard" না হয়, তবে ব্যাক বাটনে চাপ দিলে ড্যাশবোর্ডে ফিরে আসবে
+    BackHandler(enabled = currentScreen != "dashboard") {
+        currentScreen = "dashboard"
+    }
+
     if (showUpdateDialog) {
         AlertDialog(
             onDismissRequest = { showUpdateDialog = false },
-            title = { Text(text = "🚀 New Update Available!", color = Color(0xFF39FF14), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
+            title = { Text(text = "🚀 New Update Available!", color = neonGreen, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
             text = { Text(text = "Version $newVersion is now available on GitHub.", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 14.sp) },
             confirmButton = {
                 Button(onClick = {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
                     showUpdateDialog = false
-                }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF39FF14))) {
+                }, colors = ButtonDefaults.buttonColors(containerColor = neonGreen)) {
                     Text("UPDATE NOW", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showUpdateDialog = false }) { Text("LATER", color = Color.Gray) }
             },
-            containerColor = Color(0xFF151515)
+            containerColor = cardColor
         )
     }
 
     when (currentScreen) {
-        "main" -> MainTerminalScreen(
+        "dashboard" -> MainDashboard(
+            onNavigateToFreeze = { currentScreen = "freeze" },
+            onNavigateToDisable = { currentScreen = "disable" },
             onNavigateToSelector = { currentScreen = "selector" },
+            onNavigateToFps = { currentScreen = "fps" },
             onNavigateToCrosshair = { 
                 if (Settings.canDrawOverlays(context)) currentScreen = "crosshair" 
                 else context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
             },
-            onNavigateToFps = { currentScreen = "fps" }
-        )
-        "selector" -> AppSelectorScreen(onBack = { currentScreen = "main" })
-        "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "main" }) // onNavigateToAimApps বাদ গেছে
-        "fps" -> FpsBoostScreen(onBack = { currentScreen = "main" })
-    }
-}
-
-@Composable
-fun MainTerminalScreen(
-    onNavigateToSelector: () -> Unit, 
-    onNavigateToCrosshair: () -> Unit,
-    onNavigateToFps: () -> Unit
-) {
-    val context = LocalContext.current
-    val bgColor = Color(0xFF0A0A0A)
-    val terminalBg = Color(0xFF111111)
-    val neonGreen = Color(0xFF39FF14)
-    val neonCyan = Color(0xFF00FFFF)
-    val textColor = Color(0xFFAAAAAA)
-    val neonRed = Color(0xFFFF3131)
-    val neonPurple = Color(0xFFBF00FF)
-    val neonOrange = Color(0xFFFFA500)
-    val neonYellow = Color(0xFFFFFF00)
-
-    var isConnected by remember { mutableStateOf(false) }
-    var isToolboxRunning by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(LogManager.logs.size) {
-        if (LogManager.logs.isNotEmpty()) listState.animateScrollToItem(LogManager.logs.size - 1)
-    }
-
-    Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(12.dp)) {
-        Text("BACKGROUND KILLER", color = neonGreen, fontFamily = FontFamily.Monospace, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp, bottom = 10.dp))
-
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Button(onClick = {
+            onShizukuConnect = {
                 if (Shizuku.isPreV11() || Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    isConnected = true
                     LogManager.addLog("> Shizuku already connected.")
                 } else {
                     LogManager.addLog("> Requesting Shizuku permission...")
                     Shizuku.requestPermission(1)
                 }
-            }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonCyan, RoundedCornerShape(6.dp)).background(Color(0xFF001A1A), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
-                Text("SHIZUKU", color = neonCyan, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
             }
-            Button(onClick = { onNavigateToSelector() }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonPurple, RoundedCornerShape(6.dp)).background(Color(0xFF1A001A), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
-                Text("APPS", color = neonPurple, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
-            }
-            Button(onClick = { onNavigateToCrosshair() }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonOrange, RoundedCornerShape(6.dp)).background(Color(0xFF1A0F00), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
-                Text("AIM", color = neonOrange, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
-            }
+        )
+        "freeze" -> AppFreezeScreen(onBack = { currentScreen = "dashboard" })
+        "disable" -> AppDisableScreen(onBack = { currentScreen = "dashboard" })
+        "selector" -> AppSelectorScreen(onBack = { currentScreen = "dashboard" }) 
+        "fps" -> FpsBoostScreen(onBack = { currentScreen = "dashboard" })
+        "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "dashboard" })
+    }
+}
+
+@Composable
+fun MainDashboard(
+    onNavigateToFreeze: () -> Unit,
+    onNavigateToDisable: () -> Unit,
+    onNavigateToSelector: () -> Unit,
+    onNavigateToFps: () -> Unit,
+    onNavigateToCrosshair: () -> Unit,
+    onShizukuConnect: () -> Unit
+) {
+    val context = LocalContext.current
+    val bgColor = Color(0xFF0A0A0A)
+    val neonGreen = Color(0xFF39FF14)
+    val neonCyan = Color(0xFF00FFFF)
+    val neonRed = Color(0xFFFF3131)
+    val neonPurple = Color(0xFFBF00FF)
+    val neonOrange = Color(0xFFFFA500)
+    val neonBlue = Color(0xFF1E90FF)
+    val textColor = Color(0xFFAAAAAA)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgColor)
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "BACKGROUND KILLER",
+            color = neonGreen,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
+        )
+        Text(
+            text = "v1.4.0 Pro Edition",
+            color = textColor,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(bottom = 20.dp)
+        )
+
+        Button(
+            onClick = { onShizukuConnect() },
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF001A1A)),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .border(1.dp, neonCyan, RoundedCornerShape(8.dp))
+        ) {
+            Text("CONNECT SHIZUKU", color = neonCyan, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         }
 
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Button(onClick = { onNavigateToFps() }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonYellow, RoundedCornerShape(6.dp)).background(Color(0xFF1A1A00), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
-                Text("FPS BOOST", color = neonYellow, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
-            }
-            Button(onClick = {
-                val serviceIntent = Intent(context, KillerService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(serviceIntent) else context.startService(serviceIntent)
-                LogManager.addLog("> Initializing Boost Engine...")
-            }, colors = ButtonDefaults.buttonColors(containerColor = neonGreen), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp), contentPadding = PaddingValues(0.dp)) {
-                Text("START", color = Color.Black, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
-            Button(onClick = {
-                context.stopService(Intent(context, KillerService::class.java))
-                LogManager.addLog("> Terminating Boost Engine.")
-            }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), shape = RoundedCornerShape(6.dp), modifier = Modifier.weight(1f).height(45.dp).border(1.dp, neonRed, RoundedCornerShape(6.dp)).background(Color(0xFF1A0000), RoundedCornerShape(6.dp)), contentPadding = PaddingValues(0.dp)) {
-                Text("STOP", color = neonRed, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-            }
+        Spacer(modifier = Modifier.height(15.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DashboardCard(
+                title = "FREEZE APPS",
+                icon = "🧊",
+                color = neonCyan,
+                modifier = Modifier.weight(1f),
+                onClick = onNavigateToFreeze
+            )
+            DashboardCard(
+                title = "DISABLE APPS",
+                icon = "🚫",
+                color = neonRed,
+                modifier = Modifier.weight(1f),
+                onClick = onNavigateToDisable
+            )
+        }
+        
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DashboardCard(
+                title = "RAM CLEANER",
+                icon = "🧹",
+                color = neonGreen,
+                modifier = Modifier.weight(1f),
+                onClick = onNavigateToSelector
+            )
+            DashboardCard(
+                title = "FPS BOOST",
+                icon = "🔥",
+                color = neonOrange,
+                modifier = Modifier.weight(1f),
+                onClick = onNavigateToFps
+            )
         }
 
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Button(
+        Spacer(modifier = Modifier.height(10.dp))
+
+        DashboardCard(
+            title = "AIM SETTINGS",
+            icon = "🎯",
+            color = neonPurple,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onNavigateToCrosshair
+        )
+        
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            DashboardCard(
+                title = "START TOOLBOX",
+                icon = "⚙️",
+                color = neonBlue,
+                modifier = Modifier.weight(1f),
                 onClick = {
-                    if (isToolboxRunning) {
-                        context.stopService(Intent(context, ToolboxService::class.java))
-                        isToolboxRunning = false
-                        LogManager.addLog("> Toolbox Stopped.")
-                    } else {
-                        context.startService(Intent(context, ToolboxService::class.java))
-                        isToolboxRunning = true
+                    if (Settings.canDrawOverlays(context)) {
+                        val intent = Intent(context, ToolboxService::class.java)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
                         LogManager.addLog("> Toolbox Started.")
+                        Toast.makeText(context, "Toolbox Started", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "Please grant Overlay Permission", Toast.LENGTH_SHORT).show()
+                        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
                     }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = if (isToolboxRunning) neonRed else neonCyan),
-                shape = RoundedCornerShape(6.dp),
-                modifier = Modifier.fillMaxWidth().height(45.dp)
-            ) {
-                Text(if (isToolboxRunning) "STOP SIDE TOOLBOX" else "START SIDE TOOLBOX", color = Color.Black, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Text("LIVE TERMINAL:", color = textColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-        Spacer(modifier = Modifier.height(4.dp))
-        Box(modifier = Modifier.fillMaxWidth().weight(1f).background(terminalBg, RoundedCornerShape(6.dp)).border(1.dp, Color.DarkGray, RoundedCornerShape(6.dp)).padding(10.dp)) {
-            LazyColumn(state = listState) {
-                items(LogManager.logs) { log ->
-                    Text(text = log, color = if (log.contains("Killed")) neonRed else if (log.contains("Success") || log.contains("granted")) neonGreen else neonCyan, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp))
                 }
-            }
+            )
+            DashboardCard(
+                title = "STOP TOOLBOX",
+                icon = "🛑",
+                color = neonRed,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    context.stopService(Intent(context, ToolboxService::class.java))
+                    LogManager.addLog("> Toolbox Stopped.")
+                    Toast.makeText(context, "Toolbox Stopped", Toast.LENGTH_SHORT).show()
+                }
+            )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Developer: tuhin118", color = textColor, fontFamily = FontFamily.Monospace, fontSize = 10.sp, modifier = Modifier.clickable { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/tuhin118"))) }.padding(vertical = 2.dp))
-            Text("TikTok: @error_game_ar", color = textColor, fontFamily = FontFamily.Monospace, fontSize = 10.sp, modifier = Modifier.clickable { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.tiktok.com/@error_game_ar?_r=1&_t=ZS-992Kh3ITMwC"))) }.padding(vertical = 2.dp))
+        Spacer(modifier = Modifier.weight(1f))
+
+        LiveTerminalBox()
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Developer: tuhin118 | TikTok: @error_game_ar",
+            color = textColor,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            modifier = Modifier.padding(bottom = 5.dp)
+        )
+    }
+}
+
+@Composable
+fun DashboardCard(
+    title: String,
+    icon: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Card(
+        modifier = modifier
+            .height(90.dp)
+            .clickable { onClick() },
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF151515)),
+        shape = RoundedCornerShape(12.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, color.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(text = icon, fontSize = 24.sp)
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = title,
+                color = color,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
         }
     }
 }
