@@ -1,16 +1,118 @@
 package com.example.backgroundkiller
 
-import androidx.compose.runtime.mutableStateListOf
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class CommandType {
+    ROOT,
+    SHIZUKU,
+    APP_API
+}
+
+data class LogEntry(
+    val id: Long,
+    val timestamp: Long,
+    val command: String,
+    val success: Boolean,
+    val type: CommandType,
+    val result: String,
+    val displayLine: String
+)
 
 object LogManager {
-    // UI-তে লাইভ লগ দেখানোর জন্য
-    val logs = mutableStateListOf<String>("> System Initializing...", "> Waiting for connection.")
-    
+
+    private const val MAX_LOGS = 200
+    private val lock = Any()
+    private var nextId = 1L
+
+    private val buffer = ArrayList<LogEntry>(MAX_LOGS).apply {
+        add(
+            LogEntry(
+                id = nextId++,
+                timestamp = System.currentTimeMillis(),
+                command = "SYSTEM_INIT",
+                success = true,
+                type = CommandType.APP_API,
+                result = "Initialized",
+                displayLine = "> System initialized. Ready for Root or Shizuku."
+            )
+        )
+    }
+
+    private val _entries = MutableStateFlow<List<LogEntry>>(buffer.toList())
+    val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+
     fun addLog(message: String) {
-        logs.add(message)
-        // লিস্ট অনেক বড় হয়ে গেলে পুরনো লগ মুছে ফেলা (যাতে অ্যাপ স্লো না হয়)
-        if (logs.size > 50) {
-            logs.removeAt(0)
+        val isError = message.contains("Error", ignoreCase = true) ||
+            message.contains("Failed", ignoreCase = true) ||
+            message.contains("Denied", ignoreCase = true)
+        val entryType = when {
+            message.contains("(Root)", ignoreCase = true) -> CommandType.ROOT
+            message.contains("(Shizuku)", ignoreCase = true) -> CommandType.SHIZUKU
+            else -> CommandType.APP_API
+        }
+        appendEntry(
+            command = "LOG",
+            success = !isError,
+            type = entryType,
+            result = message,
+            displayLine = message
+        )
+    }
+
+    fun logCommand(
+        command: String,
+        success: Boolean,
+        type: CommandType,
+        result: String
+    ) {
+        val statusLabel = if (success) "OK" else "FAIL"
+        val cleanResult = result.trim().replace("\n", " | ").take(160)
+        val summary = if (cleanResult.isEmpty()) {
+            "> [$type][$statusLabel] $command"
+        } else {
+            "> [$type][$statusLabel] $command -> $cleanResult"
+        }
+        appendEntry(
+            command = command,
+            success = success,
+            type = type,
+            result = cleanResult,
+            displayLine = summary
+        )
+    }
+
+    private fun appendEntry(
+        command: String,
+        success: Boolean,
+        type: CommandType,
+        result: String,
+        displayLine: String
+    ) {
+        synchronized(lock) {
+            if (buffer.size >= MAX_LOGS) {
+                buffer.removeAt(0)
+            }
+            buffer.add(
+                LogEntry(
+                    id = nextId++,
+                    timestamp = System.currentTimeMillis(),
+                    command = command,
+                    success = success,
+                    type = type,
+                    result = result,
+                    displayLine = displayLine
+                )
+            )
+            _entries.value = buffer.toList()
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            buffer.clear()
+            _entries.value = emptyList()
         }
     }
 }
