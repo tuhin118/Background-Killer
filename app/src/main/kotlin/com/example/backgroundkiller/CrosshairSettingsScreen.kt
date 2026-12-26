@@ -2,16 +2,38 @@ package com.example.backgroundkiller
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color as AndroidColor
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -22,6 +44,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -35,54 +58,150 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val bgColor = Color(0xFF0A0A0A)
     val neonGreen = Color(0xFF39FF14)
-    val textColor = Color(0xFFAAAAAA)
+    val neonCyan = Color(0xFF00FFFF)
     val neonRed = Color(0xFFFF3131)
-    
-    val sharedPref = context.getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
-    
-    var posXPercent by remember { mutableStateOf(sharedPref.getFloat("pos_x_pct", 0.5f)) }
-    var posYPercent by remember { mutableStateOf(sharedPref.getFloat("pos_y_pct", 0.5f)) }
+
+    val sharedPref = remember { context.getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE) }
+    val serviceStatePref = remember { context.getSharedPreferences("ServiceState", Context.MODE_PRIVATE) }
+
+    var posXPercent by remember { mutableStateOf(sharedPref.getFloat("pos_x_pct", 0.5f).coerceIn(0f, 1f)) }
+    var posYPercent by remember { mutableStateOf(sharedPref.getFloat("pos_y_pct", 0.5f).coerceIn(0f, 1f)) }
     var outerColor by remember { mutableStateOf(sharedPref.getInt("outer_color", AndroidColor.WHITE)) }
     var selectedShape by remember { mutableStateOf(sharedPref.getInt("shape", 0)) }
-    var crosshairSize by remember { mutableStateOf(sharedPref.getFloat("crosshair_size", 1.0f)) } 
-    var crosshairOpacity by remember { mutableStateOf(sharedPref.getFloat("crosshair_opacity", 1.0f)) }
+    var crosshairSize by remember { mutableStateOf(sharedPref.getFloat("crosshair_size", 1.0f).coerceIn(0.5f, 2.0f)) }
+    var crosshairOpacity by remember { mutableStateOf(sharedPref.getFloat("crosshair_opacity", 1.0f).coerceIn(0.2f, 1.0f)) }
+    var isAimRunning by remember { mutableStateOf(serviceStatePref.getBoolean("crosshair_running", false)) }
+
+    DisposableEffect(serviceStatePref) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key == "crosshair_running") {
+                isAimRunning = prefs.getBoolean("crosshair_running", false)
+            }
+        }
+        serviceStatePref.registerOnSharedPreferenceChangeListener(listener)
+        onDispose {
+            serviceStatePref.unregisterOnSharedPreferenceChangeListener(listener)
+        }
+    }
 
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val previewSizeDp = 80.dp
+    val previewHalfPx = with(LocalDensity.current) { previewSizeDp.toPx() / 2f }
 
     Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(12.dp)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("< BACK", color = Color(0xFF00FFFF), fontFamily = FontFamily.Monospace, fontSize = 14.sp, modifier = Modifier.clickable { onBack() })
-            Text("AIM CUSTOMIZER", color = neonGreen, fontFamily = FontFamily.Monospace, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "< BACK",
+                color = neonCyan,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                modifier = Modifier.clickable { onBack() }
+            )
+            Text(
+                text = "AIM CUSTOMIZER [${if (isAimRunning) "ON" else "OFF"}]",
+                color = if (isAimRunning) neonGreen else neonCyan,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
-        Text("⚠️ Global aim may cause lag on low-end phones.", color = neonRed, fontFamily = FontFamily.Monospace, fontSize = 10.sp, modifier = Modifier.padding(bottom = 10.dp))
+        Text(
+            text = "Warning: Global aim overlay may affect performance on low-end devices.",
+            color = neonRed,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            modifier = Modifier.padding(bottom = 10.dp)
+        )
 
-        Text("Size: ${(crosshairSize * 100).toInt()}%", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        Text(
+            text = "Size: ${(crosshairSize * 100).toInt()}%",
+            color = Color.White,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp
+        )
         Slider(value = crosshairSize, onValueChange = { crosshairSize = it }, valueRange = 0.5f..2.0f)
 
-        Text("Opacity: ${(crosshairOpacity * 100).toInt()}%", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        Text(
+            text = "Opacity: ${(crosshairOpacity * 100).toInt()}%",
+            color = Color.White,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp
+        )
         Slider(value = crosshairOpacity, onValueChange = { crosshairOpacity = it }, valueRange = 0.2f..1.0f)
 
-        Text("Color:", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp, bottom = 5.dp))
-        Row(modifier = Modifier.padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val colors = listOf(AndroidColor.GREEN, AndroidColor.RED, AndroidColor.CYAN, AndroidColor.WHITE, AndroidColor.BLACK)
+        Text(
+            text = "Color:",
+            color = Color.White,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp, bottom = 5.dp)
+        )
+        Row(
+            modifier = Modifier.padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val colors = listOf(
+                AndroidColor.GREEN,
+                AndroidColor.RED,
+                AndroidColor.CYAN,
+                AndroidColor.WHITE,
+                AndroidColor.BLACK
+            )
             colors.forEach { colorInt ->
-                Box(modifier = Modifier.size(36.dp).background(Color(colorInt), RoundedCornerShape(50))
-                    .border(2.dp, if (outerColor == colorInt) Color.White else Color.Transparent, RoundedCornerShape(50))
-                    .clickable { outerColor = colorInt })
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .background(Color(colorInt), RoundedCornerShape(50))
+                        .border(
+                            2.dp,
+                            if (outerColor == colorInt) Color.White else Color.DarkGray,
+                            RoundedCornerShape(50)
+                        )
+                        .clickable { outerColor = colorInt }
+                )
             }
         }
 
-        Text("Shape:", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.padding(bottom = 5.dp))
-        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 15.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val shapes = listOf("+", "O", "△", "□")
-            shapes.forEachIndexed { index, shape ->
-                Box(modifier = Modifier.weight(1f).height(40.dp).background(if(selectedShape == index) neonGreen else Color(0xFF151515), RoundedCornerShape(6.dp))
-                    .border(1.dp, if(selectedShape == index) neonGreen else Color.Gray, RoundedCornerShape(6.dp))
-                    .clickable { selectedShape = index },
+        Text(
+            text = "Shape:",
+            color = Color.White,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(bottom = 5.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 15.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val shapes = listOf("+", "O", "△", "□", "•")
+            shapes.forEachIndexed { index, shapeLabel ->
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .background(
+                            if (selectedShape == index) neonGreen else Color(0xFF151515),
+                            RoundedCornerShape(6.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (selectedShape == index) neonGreen else Color.Gray,
+                            RoundedCornerShape(6.dp)
+                        )
+                        .clickable { selectedShape = index },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(shape, color = if(selectedShape == index) Color.Black else Color.White, fontSize = 18.sp, fontFamily = FontFamily.Monospace)
+                    Text(
+                        text = shapeLabel,
+                        color = if (selectedShape == index) Color.Black else Color.White,
+                        fontSize = 18.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
             }
         }
@@ -96,13 +215,13 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                 .onSizeChanged { boxSize = it }
         ) {
             if (boxSize.width > 0 && boxSize.height > 0) {
-                val currentX = (boxSize.width * posXPercent) - 40
-                val currentY = (boxSize.height * posYPercent) - 40
+                val currentX = (boxSize.width * posXPercent) - previewHalfPx
+                val currentY = (boxSize.height * posYPercent) - previewHalfPx
 
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(currentX.roundToInt(), currentY.roundToInt()) }
-                        .size(80.dp)
+                        .size(previewSizeDp)
                         .pointerInput(boxSize) {
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
@@ -115,12 +234,12 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                     contentAlignment = Alignment.Center
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val center = Offset(size.width / 2, size.height / 2)
+                        val center = Offset(size.width / 2f, size.height / 2f)
                         val outlineColor = Color(outerColor).copy(alpha = crosshairOpacity)
                         val shadowColor = Color.Black.copy(alpha = crosshairOpacity * 0.6f)
-                        
+
                         val stroke = 2.dp.toPx() * crosshairSize
-                        val shadowStroke = stroke + 2.dp.toPx() 
+                        val shadowStroke = stroke + 2.dp.toPx()
                         val r = 8.dp.toPx() * crosshairSize
                         val gap = 2.dp.toPx() * crosshairSize
                         val len = 6.dp.toPx() * crosshairSize
@@ -144,15 +263,25 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                                 drawCircle(outlineColor, r, center, style = Stroke(width = stroke))
                             }
                             2 -> {
-                                path.moveTo(center.x, center.y - r); path.lineTo(center.x + r, center.y + r); path.lineTo(center.x - r, center.y + r); path.close()
+                                path.moveTo(center.x, center.y - r)
+                                path.lineTo(center.x + r, center.y + r)
+                                path.lineTo(center.x - r, center.y + r)
+                                path.close()
                                 drawPath(path, shadowColor, style = Stroke(width = shadowStroke))
                                 drawPath(path, outlineColor, style = Stroke(width = stroke))
                             }
                             3 -> {
-                                path.moveTo(center.x - r, center.y - r); path.lineTo(center.x + r, center.y - r)
-                                path.lineTo(center.x + r, center.y + r); path.lineTo(center.x - r, center.y + r); path.close()
+                                path.moveTo(center.x - r, center.y - r)
+                                path.lineTo(center.x + r, center.y - r)
+                                path.lineTo(center.x + r, center.y + r)
+                                path.lineTo(center.x - r, center.y + r)
+                                path.close()
                                 drawPath(path, shadowColor, style = Stroke(width = shadowStroke))
                                 drawPath(path, outlineColor, style = Stroke(width = stroke))
+                            }
+                            else -> {
+                                drawCircle(shadowColor, r / 1.5f, center)
+                                drawCircle(outlineColor, r / 2f, center)
                             }
                         }
                     }
@@ -160,33 +289,77 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
             }
         }
 
-        Spacer(modifier = Modifier.height(15.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        Button(
-            onClick = {
-                sharedPref.edit()
-                    .putFloat("pos_x_pct", posXPercent)
-                    .putFloat("pos_y_pct", posYPercent)
-                    .putInt("outer_color", outerColor)
-                    .putInt("shape", selectedShape)
-                    .putFloat("crosshair_size", crosshairSize)
-                    .putFloat("crosshair_opacity", crosshairOpacity)
-                    .apply()
-                
-                val stopIntent = Intent(context, CrosshairService::class.java).apply { action = "STOP" }
-                context.startService(stopIntent)
-                
-                val startIntent = Intent(context, CrosshairService::class.java)
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) context.startForegroundService(startIntent) else context.startService(startIntent)
-                
-                LogManager.addLog("> Aim Settings Saved & Applied")
-                onBack()
-            },
-            modifier = Modifier.fillMaxWidth().height(45.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = neonGreen),
-            shape = RoundedCornerShape(8.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("SAVE & START GLOBAL AIM", color = Color.Black, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Button(
+                onClick = {
+                    if (!Settings.canDrawOverlays(context)) {
+                        Toast.makeText(context, "Overlay permission required", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+
+                    sharedPref.edit()
+                        .putFloat("pos_x_pct", posXPercent)
+                        .putFloat("pos_y_pct", posYPercent)
+                        .putInt("outer_color", outerColor)
+                        .putInt("shape", selectedShape)
+                        .putFloat("crosshair_size", crosshairSize)
+                        .putFloat("crosshair_opacity", crosshairOpacity)
+                        .apply()
+
+                    val intent = Intent(context, CrosshairService::class.java).apply {
+                        if (isAimRunning) {
+                            action = CrosshairService.ACTION_UPDATE
+                        }
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
+                        LogManager.addLog("> Aim Settings Saved & Applied")
+                        onBack()
+                    } catch (e: Throwable) {
+                        Toast.makeText(context, "Failed to start Aim: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.weight(1.4f).height(45.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = neonGreen),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = if (isAimRunning) "SAVE & UPDATE" else "SAVE & START",
+                    color = Color.Black,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+
+            Button(
+                onClick = {
+                    context.stopService(Intent(context, CrosshairService::class.java))
+                    context.stopService(Intent(context, CrosshairMoverService::class.java))
+                    isAimRunning = false
+                    LogManager.addLog("> Global Aim Stopped.")
+                },
+                modifier = Modifier.weight(1f).height(45.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = neonRed),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = "STOP AIM",
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
         }
     }
 }
