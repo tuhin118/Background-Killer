@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -49,9 +50,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -78,12 +79,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ShellExecutor.init(this)
+        SettingsRepository.init(this)
         try {
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         } catch (_: Throwable) {
         }
         setContent {
-            MainApp(shizukuEventTick = shizukuPermissionEvent.value)
+            BackgroundKillerTheme {
+                MainApp(shizukuEventTick = shizukuPermissionEvent.value)
+            }
         }
     }
 
@@ -105,15 +109,11 @@ class MainActivity : ComponentActivity() {
 fun MainApp(shizukuEventTick: Int) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val palette = LocalAppPalette.current
 
     var currentScreen by remember {
         mutableStateOf((context as? Activity)?.intent?.getStringExtra("OPEN_SCREEN") ?: "dashboard")
     }
-
-    val cardColor = Color(0xFF151515)
-    val neonGreen = Color(0xFF39FF14)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonRed = Color(0xFFFF3131)
 
     var showUpdateDialog by remember { mutableStateOf(false) }
     var newVersion by remember { mutableStateOf("") }
@@ -222,28 +222,28 @@ fun MainApp(shizukuEventTick: Int) {
             title = {
                 Text(
                     text = "Journal Recovery Notice",
-                    color = neonRed,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.accentRed,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
                     text = warnText,
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
                     fontSize = 13.sp
                 )
             },
             confirmButton = {
                 Button(
                     onClick = { journalWarning = null },
-                    colors = ButtonDefaults.buttonColors(containerColor = neonCyan)
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
                 ) {
-                    Text("OK", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("OK", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
                 }
             },
-            containerColor = cardColor
+            containerColor = palette.surface
         )
     }
 
@@ -259,16 +259,16 @@ fun MainApp(shizukuEventTick: Int) {
             title = {
                 Text(
                     text = "Interrupted ${job.jobType.name} Detected",
-                    color = neonCyan,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.accentCyan,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
                     text = "Previous operation was interrupted ($completedCount done, $pendingCount pending). Resume remaining items or dismiss to keep managed restore list intact?",
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
                     fontSize = 13.sp
                 )
             },
@@ -282,9 +282,9 @@ fun MainApp(shizukuEventTick: Int) {
                             actionLabel = "resume"
                         )
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = neonGreen)
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
                 ) {
-                    Text("RESUME", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("RESUME", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -305,7 +305,7 @@ fun MainApp(shizukuEventTick: Int) {
                                 )
                             }
                         ) {
-                            Text("RESTORE", color = neonRed)
+                            Text("RESTORE", color = palette.accentRed)
                         }
                     }
                     TextButton(
@@ -314,11 +314,11 @@ fun MainApp(shizukuEventTick: Int) {
                             interruptedJob = null
                         }
                     ) {
-                        Text("DISMISS", color = Color.Gray)
+                        Text("DISMISS", color = palette.textSecondary)
                     }
                 }
             },
-            containerColor = cardColor
+            containerColor = palette.surface
         )
     }
 
@@ -328,16 +328,16 @@ fun MainApp(shizukuEventTick: Int) {
             title = {
                 Text(
                     text = "New Update Available!",
-                    color = neonGreen,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.accentGreen,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
                     text = "Version $newVersion is available.",
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
                     fontSize = 14.sp
                 )
             },
@@ -350,17 +350,17 @@ fun MainApp(shizukuEventTick: Int) {
                         }
                         showUpdateDialog = false
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = neonGreen)
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
                 ) {
-                    Text("UPDATE NOW", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("UPDATE NOW", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showUpdateDialog = false }) {
-                    Text("LATER", color = Color.Gray)
+                    Text("LATER", color = palette.textSecondary)
                 }
             },
-            containerColor = cardColor
+            containerColor = palette.surface
         )
     }
 
@@ -371,6 +371,7 @@ fun MainApp(shizukuEventTick: Int) {
             onNavigateToDisable = { currentScreen = "disable" },
             onNavigateToSelector = { currentScreen = "selector" },
             onNavigateToFps = { currentScreen = "fps" },
+            onNavigateToSettings = { currentScreen = "settings" },
             onNavigateToCrosshair = {
                 if (Settings.canDrawOverlays(context)) {
                     currentScreen = "crosshair"
@@ -426,6 +427,7 @@ fun MainApp(shizukuEventTick: Int) {
         "selector" -> AppSelectorScreen(onBack = { currentScreen = "dashboard" })
         "fps" -> FpsBoostScreen(onBack = { currentScreen = "dashboard" })
         "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "dashboard" })
+        "settings" -> SettingsScreen(onBack = { currentScreen = "dashboard" })
     }
 }
 
@@ -436,20 +438,13 @@ fun MainDashboard(
     onNavigateToDisable: () -> Unit,
     onNavigateToSelector: () -> Unit,
     onNavigateToFps: () -> Unit,
+    onNavigateToSettings: () -> Unit,
     onNavigateToCrosshair: () -> Unit,
     onPrivilegeAction: () -> Unit
 ) {
     val context = LocalContext.current
+    val palette = LocalAppPalette.current
     val versionName = remember { UpdateChecker.getCurrentVersion(context) }
-
-    val bgColor = Color(0xFF0A0A0A)
-    val neonGreen = Color(0xFF39FF14)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonRed = Color(0xFFFF3131)
-    val neonPurple = Color(0xFFBF00FF)
-    val neonOrange = Color(0xFFFFA500)
-    val neonBlue = Color(0xFF1E90FF)
-    val textColor = Color(0xFFAAAAAA)
 
     val privButtonText = when (privilegeStatus) {
         PrivilegeStatus.ROOT_ACTIVE -> "ROOT ACCESS ACTIVE"
@@ -458,51 +453,111 @@ fun MainDashboard(
         PrivilegeStatus.UNAVAILABLE -> "CHECK ROOT / CONNECT SHIZUKU"
     }
     val privButtonColor = when (privilegeStatus) {
-        PrivilegeStatus.ROOT_ACTIVE -> neonGreen
-        PrivilegeStatus.SHIZUKU_CONNECTED, PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> neonCyan
-        PrivilegeStatus.UNAVAILABLE -> neonOrange
+        PrivilegeStatus.ROOT_ACTIVE -> palette.accentGreen
+        PrivilegeStatus.SHIZUKU_CONNECTED, PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> palette.accentCyan
+        PrivilegeStatus.UNAVAILABLE -> palette.accentOrange
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgColor)
+            .background(palette.background)
             .systemBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "BACKGROUND KILLER",
-            color = neonGreen,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
-        )
-        Text(
-            text = "v$versionName Pro Edition",
-            color = textColor,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (palette.isDeveloper) "BACKGROUND KILLER //" else "BACKGROUND KILLER",
+                    color = palette.accentGreen,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "v$versionName | ${palette.mode.title}",
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+                    .border(1.dp, palette.accentCyan.copy(alpha = 0.7f), RoundedCornerShape(palette.cardCorner))
+                    .clickable { onNavigateToSettings() }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "SETTINGS",
+                    color = palette.accentCyan,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (palette.isDeveloper) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surfaceAlt, RoundedCornerShape(6.dp))
+                    .border(1.dp, palette.borderSubtle, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "HUD::ACTIVE",
+                    color = palette.accentPurple,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "PRIV::${privilegeStatus.name}",
+                    color = privButtonColor,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         Button(
             onClick = { onPrivilegeAction() },
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF001A1A)),
-            shape = RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = palette.surfaceAlt),
+            shape = RoundedCornerShape(palette.cardCorner),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
-                .border(1.dp, privButtonColor, RoundedCornerShape(8.dp))
+                .heightIn(min = 42.dp)
+                .border(1.dp, privButtonColor, RoundedCornerShape(palette.cardCorner))
         ) {
             Text(
                 text = privButtonText,
                 color = privButtonColor,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = palette.fontFamily,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -512,14 +567,14 @@ fun MainDashboard(
             DashboardCard(
                 title = "FREEZE APPS",
                 icon = "🧊",
-                color = neonCyan,
+                color = palette.accentCyan,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToFreeze
             )
             DashboardCard(
                 title = "DISABLE APPS",
                 icon = "🚫",
-                color = neonRed,
+                color = palette.accentRed,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToDisable
             )
@@ -531,14 +586,14 @@ fun MainDashboard(
             DashboardCard(
                 title = "RAM CLEANER",
                 icon = "🧹",
-                color = neonGreen,
+                color = palette.accentGreen,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToSelector
             )
             DashboardCard(
                 title = "FPS BOOST",
                 icon = "🔥",
-                color = neonOrange,
+                color = palette.accentOrange,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToFps
             )
@@ -549,7 +604,7 @@ fun MainDashboard(
         DashboardCard(
             title = "AIM SETTINGS",
             icon = "🎯",
-            color = neonPurple,
+            color = palette.accentPurple,
             modifier = Modifier.fillMaxWidth(),
             onClick = onNavigateToCrosshair
         )
@@ -560,7 +615,7 @@ fun MainDashboard(
             DashboardCard(
                 title = "START TOOLBOX",
                 icon = "⚙️",
-                color = neonBlue,
+                color = palette.accentBlue,
                 modifier = Modifier.weight(1f),
                 onClick = {
                     if (Settings.canDrawOverlays(context)) {
@@ -593,7 +648,7 @@ fun MainDashboard(
             DashboardCard(
                 title = "STOP TOOLBOX",
                 icon = "🛑",
-                color = neonRed,
+                color = palette.accentRed,
                 modifier = Modifier.weight(1f),
                 onClick = {
                     context.stopService(Intent(context, ToolboxService::class.java))
@@ -610,8 +665,8 @@ fun MainDashboard(
         Spacer(modifier = Modifier.height(10.dp))
         Text(
             text = "Developer: tuhin118 | TikTok: @error_game_ar",
-            color = textColor,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textSecondary,
+            fontFamily = palette.fontFamily,
             fontSize = 9.sp,
             modifier = Modifier.padding(bottom = 5.dp)
         )
@@ -626,16 +681,19 @@ fun DashboardCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val palette = LocalAppPalette.current
     Card(
         modifier = modifier
-            .height(90.dp)
+            .heightIn(min = 90.dp)
             .clickable { onClick() },
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF151515)),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.5f))
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        shape = RoundedCornerShape(palette.cardCorner),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.55f))
     ) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -644,10 +702,12 @@ fun DashboardCard(
             Text(
                 text = title,
                 color = color,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = palette.fontFamily,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
