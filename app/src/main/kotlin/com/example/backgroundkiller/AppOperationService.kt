@@ -53,6 +53,7 @@ class AppOperationService : Service() {
 
         private const val CHANNEL_ID = "AppOperationChannel"
         private const val NOTIFICATION_ID = 1002
+        private const val ABORTED_CORRUPT_JOB_ID = "ABORTED_CORRUPT_JOURNAL"
 
         @Volatile
         var isServiceRunning: Boolean = false
@@ -181,6 +182,11 @@ class AppOperationService : Service() {
     }
 
     private suspend fun runFreezeJob() {
+        if (OperationJournal.isJournalLockedDueToCorruption()) {
+            reportJournalHalted(OperationType.FREEZE)
+            return
+        }
+
         val provider = ShellExecutor.detectProvider(this, forceRefreshRoot = true)
         if (provider == PrivilegeProvider.NONE) {
             _uiState.value = OperationUiState(
@@ -243,6 +249,10 @@ class AppOperationService : Service() {
 
     private suspend fun runRestoreFreezeJob() {
         val managed = OperationJournal.getManagedFrozenMap(this)
+        if (OperationJournal.isJournalLockedDueToCorruption()) {
+            reportJournalHalted(OperationType.RESTORE_FREEZE)
+            return
+        }
         if (managed.isEmpty()) {
             _uiState.value = OperationUiState(
                 isRunning = false,
@@ -283,6 +293,11 @@ class AppOperationService : Service() {
     }
 
     private suspend fun runDisableJob() {
+        if (OperationJournal.isJournalLockedDueToCorruption()) {
+            reportJournalHalted(OperationType.DISABLE)
+            return
+        }
+
         val provider = ShellExecutor.detectProvider(this, forceRefreshRoot = true)
         if (provider == PrivilegeProvider.NONE) {
             _uiState.value = OperationUiState(
@@ -345,6 +360,10 @@ class AppOperationService : Service() {
 
     private suspend fun runRestoreDisableJob() {
         val managed = OperationJournal.getManagedDisabledMap(this)
+        if (OperationJournal.isJournalLockedDueToCorruption()) {
+            reportJournalHalted(OperationType.RESTORE_DISABLE)
+            return
+        }
         if (managed.isEmpty()) {
             _uiState.value = OperationUiState(
                 isRunning = false,
@@ -386,6 +405,10 @@ class AppOperationService : Service() {
 
     private suspend fun runResumeInterruptedJob() {
         val job = OperationJournal.getActiveJob(this)
+        if (OperationJournal.isJournalLockedDueToCorruption()) {
+            reportJournalHalted(job?.jobType)
+            return
+        }
         if (job == null) {
             _uiState.value = OperationUiState(
                 isRunning = false,
@@ -412,7 +435,24 @@ class AppOperationService : Service() {
         executeJobRecord(job)
     }
 
+    private fun reportJournalHalted(jobType: OperationType?) {
+        val msg = "Operation halted safely: Journal corruption or atomic commit failure detected."
+        _uiState.value = OperationUiState(
+            isRunning = false,
+            isDone = true,
+            jobType = jobType,
+            failedCount = 1,
+            statusMessage = msg
+        )
+        LogManager.addLog("> Error: $msg")
+    }
+
     private suspend fun executeJobRecord(job: ActiveJobRecord) {
+        if (OperationJournal.isJournalLockedDueToCorruption() || job.jobId == ABORTED_CORRUPT_JOB_ID) {
+            reportJournalHalted(job.jobType)
+            return
+        }
+
         val pm = packageManager
         val total = job.items.size
         var processed = job.items.count { it.status != ItemOpStatus.PENDING }
@@ -453,6 +493,7 @@ class AppOperationService : Service() {
 
             val currentSnap = ShellExecutor.readPackageState(this, item.packageName)
 
+            // Never mark UNKNOWN as restored or already in target state; preserve journal ownership
             if (currentSnap.presence == PackagePresence.UNKNOWN) {
                 failed++
                 processed++
@@ -494,16 +535,19 @@ class AppOperationService : Service() {
                 continue
             }
 
+            // Strictly match exact original state on Restore (0 == 0, 1 == 1);
+            // mismatch (e.g., original 0 vs current 1) falls through to ShellExecutor.restoreDisabledPackage()
             val alreadyMatchesTarget = when (job.jobType) {
                 OperationType.FREEZE -> currentSnap.suspended && !item.originalSuspended
                 OperationType.DISABLE -> !currentSnap.isEnabled &&
                     (item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT ||
                         item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED)
-                OperationType.RESTORE_FREEZE -> !currentSnap.suspended
-                OperationType.RESTORE_DISABLE -> currentSnap.isEnabled &&
-                    (currentSnap.enabledSetting == item.originalEnabledSetting ||
-                        currentSnap.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
-                        currentSnap.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                OperationType.RESTORE_FREEZE -> !item.originalSuspended && !currentSnap.suspended
+                OperationType.RESTORE_DISABLE ->
+                    (item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT ||
+                        item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) &&
+                        currentSnap.isEnabled &&
+                        currentSnap.enabledSetting == item.originalEnabledSetting
             }
 
             if (alreadyMatchesTarget) {
