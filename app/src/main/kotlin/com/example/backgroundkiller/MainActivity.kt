@@ -2,6 +2,7 @@ package com.example.backgroundkiller
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -14,82 +15,148 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
+
+    private var shizukuPermissionEvent = mutableStateOf(0)
+
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == 1 && grantResult == PackageManager.PERMISSION_GRANTED) {
-            LogManager.addLog("> Shizuku permission granted.")
+        if (requestCode == 1) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                LogManager.addLog("> Shizuku permission granted.")
+            } else {
+                LogManager.addLog("> Shizuku permission denied.")
+            }
+            shizukuPermissionEvent.value++
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Shizuku.addRequestPermissionResultListener(permissionResultListener)
-        setContent { MainApp() }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        val stopIntent = Intent(this, CrosshairService::class.java).apply { action = "STOP" }
-        startService(stopIntent)
-        val stopMoverIntent = Intent(this, CrosshairMoverService::class.java).apply { action = "STOP" }
-        startService(stopMoverIntent)
+        ShellExecutor.init(this)
+        try {
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        } catch (_: Throwable) {
+        }
+        setContent {
+            MainApp(shizukuEventTick = shizukuPermissionEvent.value)
+        }
     }
 
     override fun onDestroy() {
+        try {
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+        } catch (_: Throwable) {
+        }
+        val killerRunning = getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
+            .getBoolean("killer_running", false)
+        if (!killerRunning && !AppOperationService.isServiceRunning) {
+            ShellExecutor.unbindShizukuService(this)
+        }
         super.onDestroy()
-        Shizuku.removeRequestPermissionResultListener(permissionResultListener)
     }
 }
 
 @Composable
-fun MainApp() {
+fun MainApp(shizukuEventTick: Int) {
     val context = LocalContext.current
-    var currentScreen by remember { 
-        mutableStateOf((context as Activity).intent.getStringExtra("OPEN_SCREEN") ?: "dashboard") 
+    val scope = rememberCoroutineScope()
+
+    var currentScreen by remember {
+        mutableStateOf((context as? Activity)?.intent?.getStringExtra("OPEN_SCREEN") ?: "dashboard")
     }
 
     val cardColor = Color(0xFF151515)
     val neonGreen = Color(0xFF39FF14)
-    
+    val neonCyan = Color(0xFF00FFFF)
+    val neonRed = Color(0xFFFF3131)
+
     var showUpdateDialog by remember { mutableStateOf(false) }
     var newVersion by remember { mutableStateOf("") }
     var downloadUrl by remember { mutableStateOf("") }
 
-    // 🔔 নোটিফিকেশন পারমিশন লঞ্চার (Android 13+)
+    var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
+    var interruptedJob by remember { mutableStateOf<ActiveJobRecord?>(null) }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
             LogManager.addLog("> Notification permission granted.")
         } else {
-            LogManager.addLog("> Notification permission denied. Some features may not work.")
+            LogManager.addLog("> Notification permission denied. Service notifications may be hidden.")
         }
+    }
+
+    LaunchedEffect(shizukuEventTick) {
+        privilegeStatus = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
     }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            if (ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+
+        val recovered = withContext(Dispatchers.IO) {
+            OperationJournal.migrateLegacyPrefsIfNeeded(context)
+            OperationJournal.markInterruptedIfNotRunning(context, AppOperationService.isServiceRunning)
+            if (OperationJournal.hasPendingRecovery(context)) {
+                OperationJournal.getActiveJob(context)
+            } else {
+                null
+            }
+        }
+        interruptedJob = recovered
 
         UpdateChecker.checkForUpdate(context) { version, url ->
             newVersion = version
@@ -98,27 +165,151 @@ fun MainApp() {
         }
     }
 
-    // 📱 ফোনের সিস্টেম ব্যাক বাটন হ্যান্ডলার
-    // currentScreen যদি "dashboard" না হয়, তবে ব্যাক বাটনে চাপ দিলে ড্যাশবোর্ডে ফিরে আসবে
     BackHandler(enabled = currentScreen != "dashboard") {
         currentScreen = "dashboard"
+    }
+
+    interruptedJob?.let { job ->
+        val pendingCount = job.items.count { it.status == ItemOpStatus.PENDING }
+        val completedCount = job.items.count { it.status == ItemOpStatus.SUCCEEDED }
+        AlertDialog(
+            onDismissRequest = { interruptedJob = null },
+            title = {
+                Text(
+                    text = "Interrupted ${job.jobType.name} Detected",
+                    color = neonCyan,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Previous operation was interrupted ($completedCount done, $pendingCount pending). Resume remaining items or dismiss to keep managed restore list intact?",
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        interruptedJob = null
+                        scope.launch {
+                            val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+                            if (priv == PrivilegeStatus.ROOT_ACTIVE || priv == PrivilegeStatus.SHIZUKU_CONNECTED) {
+                                val intent = Intent(context, AppOperationService::class.java).apply {
+                                    action = AppOperationService.ACTION_RESUME_JOB
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    context.startForegroundService(intent)
+                                } else {
+                                    context.startService(intent)
+                                }
+                                currentScreen = when (job.jobType) {
+                                    OperationType.FREEZE, OperationType.RESTORE_FREEZE -> "freeze"
+                                    OperationType.DISABLE, OperationType.RESTORE_DISABLE -> "disable"
+                                }
+                            } else if (priv == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
+                                try {
+                                    if (ShellExecutor.isShizukuBinderAlive()) {
+                                        Shizuku.requestPermission(1)
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                                Toast.makeText(context, "Grant Shizuku permission to resume", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Root or Shizuku required to resume", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = neonGreen)
+                ) {
+                    Text("RESUME", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (job.jobType == OperationType.FREEZE || job.jobType == OperationType.DISABLE) {
+                        TextButton(
+                            onClick = {
+                                interruptedJob = null
+                                scope.launch {
+                                    val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+                                    if (priv == PrivilegeStatus.ROOT_ACTIVE || priv == PrivilegeStatus.SHIZUKU_CONNECTED) {
+                                        val restoreAction = if (job.jobType == OperationType.FREEZE) {
+                                            AppOperationService.ACTION_RESTORE_FREEZE
+                                        } else {
+                                            AppOperationService.ACTION_RESTORE_DISABLE
+                                        }
+                                        val intent = Intent(context, AppOperationService::class.java).apply {
+                                            action = restoreAction
+                                        }
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            context.startForegroundService(intent)
+                                        } else {
+                                            context.startService(intent)
+                                        }
+                                        currentScreen = if (job.jobType == OperationType.FREEZE) "freeze" else "disable"
+                                    } else {
+                                        Toast.makeText(context, "Root or Shizuku required to restore", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("RESTORE", color = neonRed)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            OperationJournal.clearActiveJob(context)
+                            interruptedJob = null
+                        }
+                    ) {
+                        Text("DISMISS", color = Color.Gray)
+                    }
+                }
+            },
+            containerColor = cardColor
+        )
     }
 
     if (showUpdateDialog) {
         AlertDialog(
             onDismissRequest = { showUpdateDialog = false },
-            title = { Text(text = "🚀 New Update Available!", color = neonGreen, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-            text = { Text(text = "Version $newVersion is now available on GitHub.", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 14.sp) },
+            title = {
+                Text(
+                    text = "New Update Available!",
+                    color = neonGreen,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Version $newVersion is available.",
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp
+                )
+            },
             confirmButton = {
-                Button(onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
-                    showUpdateDialog = false
-                }, colors = ButtonDefaults.buttonColors(containerColor = neonGreen)) {
+                Button(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
+                        } catch (_: Throwable) {
+                        }
+                        showUpdateDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = neonGreen)
+                ) {
                     Text("UPDATE NOW", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUpdateDialog = false }) { Text("LATER", color = Color.Gray) }
+                TextButton(onClick = { showUpdateDialog = false }) {
+                    Text("LATER", color = Color.Gray)
+                }
             },
             containerColor = cardColor
         )
@@ -126,26 +317,64 @@ fun MainApp() {
 
     when (currentScreen) {
         "dashboard" -> MainDashboard(
+            privilegeStatus = privilegeStatus,
             onNavigateToFreeze = { currentScreen = "freeze" },
             onNavigateToDisable = { currentScreen = "disable" },
             onNavigateToSelector = { currentScreen = "selector" },
             onNavigateToFps = { currentScreen = "fps" },
-            onNavigateToCrosshair = { 
-                if (Settings.canDrawOverlays(context)) currentScreen = "crosshair" 
-                else context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
-            },
-            onShizukuConnect = {
-                if (Shizuku.isPreV11() || Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    LogManager.addLog("> Shizuku already connected.")
+            onNavigateToCrosshair = {
+                if (Settings.canDrawOverlays(context)) {
+                    currentScreen = "crosshair"
                 } else {
-                    LogManager.addLog("> Requesting Shizuku permission...")
-                    Shizuku.requestPermission(1)
+                    try {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + context.packageName)
+                            )
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+            },
+            onPrivilegeAction = {
+                scope.launch {
+                    val refreshed = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+                    privilegeStatus = refreshed
+                    when (refreshed) {
+                        PrivilegeStatus.ROOT_ACTIVE -> {
+                            LogManager.addLog("> Root access is active. Shizuku is not required.")
+                            Toast.makeText(context, "Root access active", Toast.LENGTH_SHORT).show()
+                        }
+                        PrivilegeStatus.SHIZUKU_CONNECTED -> {
+                            LogManager.addLog("> Shizuku is connected and authorized.")
+                            Toast.makeText(context, "Shizuku connected", Toast.LENGTH_SHORT).show()
+                        }
+                        PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> {
+                            LogManager.addLog("> Requesting Shizuku permission...")
+                            try {
+                                if (ShellExecutor.isShizukuBinderAlive()) {
+                                    Shizuku.requestPermission(1)
+                                }
+                            } catch (e: Throwable) {
+                                LogManager.addLog("> Error requesting Shizuku: ${e.message}")
+                            }
+                        }
+                        PrivilegeStatus.UNAVAILABLE -> {
+                            LogManager.addLog("> Root unavailable and Shizuku service not running.")
+                            Toast.makeText(
+                                context,
+                                "Root not found. Start Shizuku app first.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             }
         )
         "freeze" -> AppFreezeScreen(onBack = { currentScreen = "dashboard" })
         "disable" -> AppDisableScreen(onBack = { currentScreen = "dashboard" })
-        "selector" -> AppSelectorScreen(onBack = { currentScreen = "dashboard" }) 
+        "selector" -> AppSelectorScreen(onBack = { currentScreen = "dashboard" })
         "fps" -> FpsBoostScreen(onBack = { currentScreen = "dashboard" })
         "crosshair" -> CrosshairSettingsScreen(onBack = { currentScreen = "dashboard" })
     }
@@ -153,14 +382,17 @@ fun MainApp() {
 
 @Composable
 fun MainDashboard(
+    privilegeStatus: PrivilegeStatus,
     onNavigateToFreeze: () -> Unit,
     onNavigateToDisable: () -> Unit,
     onNavigateToSelector: () -> Unit,
     onNavigateToFps: () -> Unit,
     onNavigateToCrosshair: () -> Unit,
-    onShizukuConnect: () -> Unit
+    onPrivilegeAction: () -> Unit
 ) {
     val context = LocalContext.current
+    val versionName = remember { UpdateChecker.getCurrentVersion(context) }
+
     val bgColor = Color(0xFF0A0A0A)
     val neonGreen = Color(0xFF39FF14)
     val neonCyan = Color(0xFF00FFFF)
@@ -170,10 +402,24 @@ fun MainDashboard(
     val neonBlue = Color(0xFF1E90FF)
     val textColor = Color(0xFFAAAAAA)
 
+    val privButtonText = when (privilegeStatus) {
+        PrivilegeStatus.ROOT_ACTIVE -> "ROOT ACCESS ACTIVE"
+        PrivilegeStatus.SHIZUKU_CONNECTED -> "SHIZUKU CONNECTED"
+        PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "GRANT SHIZUKU PERMISSION"
+        PrivilegeStatus.UNAVAILABLE -> "CHECK ROOT / CONNECT SHIZUKU"
+    }
+    val privButtonColor = when (privilegeStatus) {
+        PrivilegeStatus.ROOT_ACTIVE -> neonGreen
+        PrivilegeStatus.SHIZUKU_CONNECTED, PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> neonCyan
+        PrivilegeStatus.UNAVAILABLE -> neonOrange
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
+            .systemBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -183,29 +429,35 @@ fun MainDashboard(
             fontFamily = FontFamily.Monospace,
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
+            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
         )
         Text(
-            text = "v1.4.0 Pro Edition",
+            text = "v$versionName Pro Edition",
             color = textColor,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            modifier = Modifier.padding(bottom = 20.dp)
+            modifier = Modifier.padding(bottom = 16.dp)
         )
 
         Button(
-            onClick = { onShizukuConnect() },
+            onClick = { onPrivilegeAction() },
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF001A1A)),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp)
-                .border(1.dp, neonCyan, RoundedCornerShape(8.dp))
+                .height(42.dp)
+                .border(1.dp, privButtonColor, RoundedCornerShape(8.dp))
         ) {
-            Text("CONNECT SHIZUKU", color = neonCyan, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = privButtonText,
+                color = privButtonColor,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
-        Spacer(modifier = Modifier.height(15.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             DashboardCard(
@@ -223,7 +475,7 @@ fun MainDashboard(
                 onClick = onNavigateToDisable
             )
         }
-        
+
         Spacer(modifier = Modifier.height(10.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -252,7 +504,7 @@ fun MainDashboard(
             modifier = Modifier.fillMaxWidth(),
             onClick = onNavigateToCrosshair
         )
-        
+
         Spacer(modifier = Modifier.height(10.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -263,17 +515,29 @@ fun MainDashboard(
                 modifier = Modifier.weight(1f),
                 onClick = {
                     if (Settings.canDrawOverlays(context)) {
-                        val intent = Intent(context, ToolboxService::class.java)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(intent)
-                        } else {
-                            context.startService(intent)
+                        try {
+                            val intent = Intent(context, ToolboxService::class.java)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(intent)
+                            } else {
+                                context.startService(intent)
+                            }
+                            LogManager.addLog("> Toolbox Started.")
+                            Toast.makeText(context, "Toolbox Started", Toast.LENGTH_SHORT).show()
+                        } catch (e: Throwable) {
+                            Toast.makeText(context, "Failed: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
-                        LogManager.addLog("> Toolbox Started.")
-                        Toast.makeText(context, "Toolbox Started", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(context, "Please grant Overlay Permission", Toast.LENGTH_SHORT).show()
-                        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
+                        try {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:" + context.packageName)
+                                )
+                            )
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
             )
@@ -290,7 +554,7 @@ fun MainDashboard(
             )
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(14.dp))
 
         LiveTerminalBox()
 
@@ -319,7 +583,7 @@ fun DashboardCard(
             .clickable { onClick() },
         colors = CardDefaults.cardColors(containerColor = Color(0xFF151515)),
         shape = RoundedCornerShape(12.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, color.copy(alpha = 0.5f))
+        border = BorderStroke(1.dp, color.copy(alpha = 0.5f))
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -334,7 +598,7 @@ fun DashboardCard(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                textAlign = TextAlign.Center
             )
         }
     }
