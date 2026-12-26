@@ -18,19 +18,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
 fun LiveTerminalBox(modifier: Modifier = Modifier) {
-    val terminalBg = Color(0xFF111111)
-    val neonGreen = Color(0xFF39FF14)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonRed = Color(0xFFFF3131)
-    val textColor = Color(0xFFAAAAAA)
-
+    val palette = LocalAppPalette.current
     val logs by LogManager.entries.collectAsState()
     val listState = rememberLazyListState()
     val lastId = logs.lastOrNull()?.id
@@ -43,9 +36,9 @@ fun LiveTerminalBox(modifier: Modifier = Modifier) {
 
     Column(modifier = modifier) {
         Text(
-            text = "LIVE TERMINAL:",
-            color = textColor,
-            fontFamily = FontFamily.Monospace,
+            text = if (palette.isDeveloper) "LIVE TERMINAL [READ-ONLY]:" else "LIVE TERMINAL:",
+            color = palette.textSecondary,
+            fontFamily = palette.fontFamily,
             fontSize = 11.sp
         )
         Spacer(modifier = Modifier.height(4.dp))
@@ -53,21 +46,21 @@ fun LiveTerminalBox(modifier: Modifier = Modifier) {
             modifier = Modifier
                 .fillMaxWidth()
                 .height(250.dp)
-                .background(terminalBg, RoundedCornerShape(6.dp))
-                .border(1.dp, Color.DarkGray, RoundedCornerShape(6.dp))
+                .background(palette.surfaceAlt, RoundedCornerShape(palette.cardCorner))
+                .border(1.dp, palette.borderSubtle, RoundedCornerShape(palette.cardCorner))
                 .padding(10.dp)
         ) {
             LazyColumn(state = listState) {
                 items(items = logs, key = { it.id }) { entry ->
                     val entryColor = when {
-                        !entry.success -> neonRed
-                        entry.type == CommandType.ROOT || entry.type == CommandType.SHIZUKU -> neonGreen
-                        else -> neonCyan
+                        !entry.success -> palette.accentRed
+                        entry.type == CommandType.ROOT || entry.type == CommandType.SHIZUKU -> palette.accentGreen
+                        else -> palette.accentCyan
                     }
                     Text(
                         text = entry.displayLine,
                         color = entryColor,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = palette.fontFamily,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(bottom = 3.dp)
                     )
