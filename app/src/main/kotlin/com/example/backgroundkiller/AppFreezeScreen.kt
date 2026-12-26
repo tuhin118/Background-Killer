@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -41,11 +43,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
@@ -59,13 +60,7 @@ import rikka.shizuku.Shizuku
 fun AppFreezeScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    val bgColor = Color(0xFF0A0A0A)
-    val cardBgColor = Color(0xFF151515)
-    val textColor = Color(0xFFAAAAAA)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonRed = Color(0xFFFF3131)
-    val neonGreen = Color(0xFF39FF14)
+    val palette = LocalAppPalette.current
 
     val sharedPref = remember { context.getSharedPreferences("FreezePrefs", Context.MODE_PRIVATE) }
 
@@ -171,7 +166,12 @@ fun AppFreezeScreen(onBack: () -> Unit) {
             }
         }
 
-        Column(modifier = Modifier.fillMaxSize().background(bgColor)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.background)
+                .systemBarsPadding()
+        ) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(16.dp),
                 contentAlignment = Alignment.Center
@@ -180,9 +180,10 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                     if (opState.isRunning) {
                         Text(
                             text = if (isRestore) "RESTORING APPS..." else "FREEZING APPS...",
-                            color = if (isRestore) neonRed else neonCyan,
-                            fontFamily = FontFamily.Monospace,
+                            color = if (isRestore) palette.accentRed else palette.accentCyan,
+                            fontFamily = palette.fontFamily,
                             fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(bottom = 20.dp)
                         )
                         currentIconBitmap?.let { bitmap ->
@@ -195,15 +196,17 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                         }
                         Text(
                             text = opState.currentAppName.ifBlank { opState.currentPackage },
-                            color = Color.White,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 15.sp
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = "Progress: ${opState.processedCount}/${opState.totalCount} | OK: ${opState.succeededCount} | Failed: ${opState.failedCount}",
-                            color = textColor,
-                            fontFamily = FontFamily.Monospace,
+                            color = palette.textSecondary,
+                            fontFamily = palette.fontFamily,
                             fontSize = 12.sp
                         )
                     } else {
@@ -217,22 +220,22 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                             else -> "OPERATION FINISHED"
                         }
                         val headerColor = when {
-                            opState.privilegeLost || opState.failedCount > 0 -> neonRed
-                            allGood -> neonGreen
-                            else -> neonCyan
+                            opState.privilegeLost || opState.failedCount > 0 -> palette.accentRed
+                            allGood -> palette.accentGreen
+                            else -> palette.accentCyan
                         }
                         Text(
                             text = headerText,
                             color = headerColor,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = palette.fontFamily,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
                             text = opState.statusMessage,
-                            color = Color.White,
-                            fontFamily = FontFamily.Monospace,
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
                             fontSize = 12.sp
                         )
                         Spacer(modifier = Modifier.height(20.dp))
@@ -240,9 +243,13 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                             onClick = {
                                 AppOperationService.resetUiState()
                                 scope.launch { refreshData() }
-                            }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCyan,
+                                contentColor = palette.onAccentCyan
+                            )
                         ) {
-                            Text("BACK TO LIST", fontFamily = FontFamily.Monospace)
+                            Text("BACK TO LIST", fontFamily = palette.fontFamily, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -253,34 +260,39 @@ fun AppFreezeScreen(onBack: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(bgColor)
+                .background(palette.background)
+                .systemBarsPadding()
                 .padding(horizontal = 16.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "< BACK",
-                    color = neonCyan,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.accentCyan,
+                    fontFamily = palette.fontFamily,
                     fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.clickable { onBack() }
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "DEEP FREEZE ($managedFrozenCount frozen)",
-                    color = neonCyan,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
+                    color = palette.accentCyan,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             Text(
                 text = "Select apps to KEEP RUNNING (Launcher & Keyboard auto-protected)",
-                color = textColor,
-                fontFamily = FontFamily.Monospace,
+                color = palette.textSecondary,
+                fontFamily = palette.fontFamily,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
@@ -288,8 +300,8 @@ fun AppFreezeScreen(onBack: () -> Unit) {
             actionErrorMsg?.let { err ->
                 Text(
                     text = err,
-                    color = neonRed,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.accentRed,
+                    fontFamily = palette.fontFamily,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
@@ -301,18 +313,19 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                 label = {
                     Text(
                         text = "Search apps...",
-                        color = textColor,
-                        fontFamily = FontFamily.Monospace,
+                        color = palette.textSecondary,
+                        fontFamily = palette.fontFamily,
                         fontSize = 12.sp
                     )
                 },
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = neonCyan,
-                    unfocusedBorderColor = Color.DarkGray,
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
+                    focusedBorderColor = palette.accentCyan,
+                    unfocusedBorderColor = palette.borderSubtle,
+                    focusedTextColor = palette.textPrimary,
+                    unfocusedTextColor = palette.textPrimary,
+                    cursorColor = palette.accentCyan
                 ),
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(palette.cardCorner),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
             )
 
@@ -340,11 +353,11 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(cardBgColor, RoundedCornerShape(8.dp))
+                            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
                             .border(
                                 1.dp,
-                                if (isChecked) neonCyan else Color.DarkGray,
-                                RoundedCornerShape(8.dp)
+                                if (isChecked) palette.accentCyan else palette.borderSubtle,
+                                RoundedCornerShape(palette.cardCorner)
                             )
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -366,11 +379,14 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
                                 text = appName,
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp
+                                color = palette.textPrimary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 13.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Switch(
                             checked = isChecked,
                             onCheckedChange = { checked ->
@@ -383,8 +399,10 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                                 sharedPref.edit().putStringSet("freeze_whitelist", newList).apply()
                             },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.Black,
-                                checkedTrackColor = neonCyan
+                                checkedThumbColor = palette.onAccentCyan,
+                                checkedTrackColor = palette.accentCyan,
+                                uncheckedThumbColor = palette.textSecondary,
+                                uncheckedTrackColor = palette.surfaceAlt
                             )
                         )
                     }
@@ -399,15 +417,17 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                     onClick = {
                         startFreezeOperation(AppOperationService.ACTION_FREEZE)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = neonCyan),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(1f).height(45.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan),
+                    shape = RoundedCornerShape(palette.cardCorner),
+                    modifier = Modifier.weight(1f).heightIn(min = 45.dp)
                 ) {
                     Text(
                         text = "FREEZE",
-                        color = Color.Black,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
+                        color = palette.onAccentCyan,
+                        fontFamily = palette.fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -421,15 +441,17 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                             startFreezeOperation(AppOperationService.ACTION_RESTORE_FREEZE)
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = neonRed),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(1f).height(45.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentRed),
+                    shape = RoundedCornerShape(palette.cardCorner),
+                    modifier = Modifier.weight(1f).heightIn(min = 45.dp)
                 ) {
                     Text(
                         text = "RESTORE",
-                        color = Color.White,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
+                        color = palette.onAccentRed,
+                        fontFamily = palette.fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
