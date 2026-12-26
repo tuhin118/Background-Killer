@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,8 +47,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -56,10 +58,7 @@ import kotlin.math.roundToInt
 @Composable
 fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    val bgColor = Color(0xFF0A0A0A)
-    val neonGreen = Color(0xFF39FF14)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonRed = Color(0xFFFF3131)
+    val palette = LocalAppPalette.current
 
     val sharedPref = remember { context.getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE) }
     val serviceStatePref = remember { context.getSharedPreferences("ServiceState", Context.MODE_PRIVATE) }
@@ -88,7 +87,13 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val previewSizeDp = 80.dp
     val previewHalfPx = with(LocalDensity.current) { previewSizeDp.toPx() / 2f }
 
-    Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(12.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.background)
+            .systemBarsPadding()
+            .padding(12.dp)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -96,50 +101,53 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
         ) {
             Text(
                 text = "< BACK",
-                color = neonCyan,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentCyan,
+                fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.clickable { onBack() }
             )
             Text(
                 text = "AIM CUSTOMIZER [${if (isAimRunning) "ON" else "OFF"}]",
-                color = if (isAimRunning) neonGreen else neonCyan,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold
+                color = if (isAimRunning) palette.accentGreen else palette.accentCyan,
+                fontFamily = palette.fontFamily,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
         Text(
             text = "Warning: Global aim overlay may affect performance on low-end devices.",
-            color = neonRed,
-            fontFamily = FontFamily.Monospace,
+            color = palette.accentRed,
+            fontFamily = palette.fontFamily,
             fontSize = 10.sp,
-            modifier = Modifier.padding(bottom = 10.dp)
+            modifier = Modifier.padding(bottom = 8.dp)
         )
 
         Text(
             text = "Size: ${(crosshairSize * 100).toInt()}%",
-            color = Color.White,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textPrimary,
+            fontFamily = palette.fontFamily,
             fontSize = 12.sp
         )
         Slider(value = crosshairSize, onValueChange = { crosshairSize = it }, valueRange = 0.5f..2.0f)
 
         Text(
             text = "Opacity: ${(crosshairOpacity * 100).toInt()}%",
-            color = Color.White,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textPrimary,
+            fontFamily = palette.fontFamily,
             fontSize = 12.sp
         )
         Slider(value = crosshairOpacity, onValueChange = { crosshairOpacity = it }, valueRange = 0.2f..1.0f)
 
         Text(
             text = "Color:",
-            color = Color.White,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textPrimary,
+            fontFamily = palette.fontFamily,
             fontSize = 12.sp,
-            modifier = Modifier.padding(top = 8.dp, bottom = 5.dp)
+            modifier = Modifier.padding(top = 6.dp, bottom = 5.dp)
         )
         Row(
             modifier = Modifier.padding(bottom = 10.dp),
@@ -155,11 +163,11 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
             colors.forEach { colorInt ->
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(34.dp)
                         .background(Color(colorInt), RoundedCornerShape(50))
                         .border(
                             2.dp,
-                            if (outerColor == colorInt) Color.White else Color.DarkGray,
+                            if (outerColor == colorInt) palette.accentCyan else palette.borderSubtle,
                             RoundedCornerShape(50)
                         )
                         .clickable { outerColor = colorInt }
@@ -169,28 +177,29 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
 
         Text(
             text = "Shape:",
-            color = Color.White,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textPrimary,
+            fontFamily = palette.fontFamily,
             fontSize = 12.sp,
             modifier = Modifier.padding(bottom = 5.dp)
         )
         Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 15.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             val shapes = listOf("+", "O", "△", "□", "•")
             shapes.forEachIndexed { index, shapeLabel ->
+                val selected = selectedShape == index
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp)
+                        .heightIn(min = 38.dp)
                         .background(
-                            if (selectedShape == index) neonGreen else Color(0xFF151515),
+                            if (selected) palette.accentGreen else palette.surface,
                             RoundedCornerShape(6.dp)
                         )
                         .border(
                             1.dp,
-                            if (selectedShape == index) neonGreen else Color.Gray,
+                            if (selected) palette.accentGreen else palette.borderSubtle,
                             RoundedCornerShape(6.dp)
                         )
                         .clickable { selectedShape = index },
@@ -198,20 +207,21 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                 ) {
                     Text(
                         text = shapeLabel,
-                        color = if (selectedShape == index) Color.Black else Color.White,
-                        fontSize = 18.sp,
-                        fontFamily = FontFamily.Monospace
+                        color = if (selected) palette.onAccentGreen else palette.textPrimary,
+                        fontSize = 17.sp,
+                        fontFamily = palette.fontFamily
                     )
                 }
             }
         }
 
+        // Keep dark preview surface even in Light Mode so white crosshairs remain clearly visible
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(Color(0xFF1E1E1E), RoundedCornerShape(8.dp))
-                .border(1.dp, Color.DarkGray, RoundedCornerShape(8.dp))
+                .background(Color(0xFF1E1E1E), RoundedCornerShape(palette.cardCorner))
+                .border(1.dp, palette.borderSubtle, RoundedCornerShape(palette.cardCorner))
                 .onSizeChanged { boxSize = it }
         ) {
             if (boxSize.width > 0 && boxSize.height > 0) {
@@ -328,16 +338,18 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                         Toast.makeText(context, "Failed to start Aim: ${e.message}", Toast.LENGTH_SHORT).show()
                     }
                 },
-                modifier = Modifier.weight(1.4f).height(45.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = neonGreen),
-                shape = RoundedCornerShape(8.dp)
+                modifier = Modifier.weight(1.4f).heightIn(min = 45.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen),
+                shape = RoundedCornerShape(palette.cardCorner)
             ) {
                 Text(
                     text = if (isAimRunning) "SAVE & UPDATE" else "SAVE & START",
-                    color = Color.Black,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.onAccentGreen,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -348,16 +360,18 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                     isAimRunning = false
                     LogManager.addLog("> Global Aim Stopped.")
                 },
-                modifier = Modifier.weight(1f).height(45.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = neonRed),
-                shape = RoundedCornerShape(8.dp)
+                modifier = Modifier.weight(1f).heightIn(min = 45.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentRed),
+                shape = RoundedCornerShape(palette.cardCorner)
             ) {
                 Text(
                     text = "STOP AIM",
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.onAccentRed,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
