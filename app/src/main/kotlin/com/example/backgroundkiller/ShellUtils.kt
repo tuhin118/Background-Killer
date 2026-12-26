@@ -41,6 +41,12 @@ enum class PrivilegeStatus {
     UNAVAILABLE
 }
 
+enum class PackagePresence {
+    INSTALLED,
+    NOT_INSTALLED,
+    UNKNOWN
+}
+
 data class CommandResult(
     val exitCode: Int,
     val stdout: String,
@@ -54,11 +60,12 @@ data class CommandResult(
 }
 
 data class PackageStateSnapshot(
-    val exists: Boolean,
+    val presence: PackagePresence,
     val suspended: Boolean,
     val enabledSetting: Int,
     val isEnabled: Boolean,
-    val stopped: Boolean
+    val stopped: Boolean,
+    val errorMessage: String = ""
 )
 
 data class VerifiedOpResult(
@@ -66,6 +73,8 @@ data class VerifiedOpResult(
     val skippedAlreadyInState: Boolean = false,
     val blockedByPolicy: Boolean = false,
     val privilegeLost: Boolean = false,
+    val packageNotInstalled: Boolean = false,
+    val stateUnknown: Boolean = false,
     val message: String,
     val providerUsed: PrivilegeProvider = PrivilegeProvider.NONE
 )
@@ -124,7 +133,7 @@ object ProtectedPackages {
             try {
                 val roleManager = context.getSystemService(Context.ROLE_SERVICE) as? RoleManager
                 if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_HOME)) {
-                    // RoleManager.getRoleHolders requires privileged permission on some versions; ignore if denied
+                    // RoleManager.getRoleHolders is privileged-only on some builds; HOME intent resolution covers launchers
                 }
             } catch (_: Throwable) {
             }
@@ -169,8 +178,10 @@ object ShellExecutor {
     private const val CMD_TIMEOUT_MS = 10_000L
     private const val BIND_TIMEOUT_MS = 4_000L
     private const val ROOT_CACHE_TTL_MS = 30_000L
+    private const val USER_SERVICE_TAG = "bg_killer_shell"
 
-    private val allowedBinaries = setOf("pm", "am", "dumpsys", "pidof", "ps", "id")
+    private val userIdRegex = Regex("^[0-9]{1,5}$")
+    private val allowedPmOps = setOf("suspend", "unsuspend", "disable-user", "default-state", "enable")
 
     private val privilegeMutex = Mutex()
     private val shizukuBindMutex = Mutex()
@@ -359,6 +370,7 @@ object ShellExecutor {
                 ComponentName(appCtx.packageName, ShizukuShellService::class.java.name)
             )
                 .daemon(false)
+                .tag(USER_SERVICE_TAG)
                 .processNameSuffix("shell_service")
                 .debuggable(isDebuggable)
                 .version(versionCode)
@@ -382,24 +394,73 @@ object ShellExecutor {
         }
     }
 
+    private fun validateCommandTemplate(args: List<String>): String? {
+        if (args.isEmpty()) return "Empty command"
+        for (token in args) {
+            if (token.isEmpty()) return "Empty argument token"
+            for (ch in token) {
+                if (ch.isWhitespace() || ch == ';' || ch == '|' || ch == '&' ||
+                    ch == '$' || ch == '`' || ch == '>' || ch == '<' ||
+                    ch == '\'' || ch == '"' || ch == '\\'
+                ) {
+                    return "Disallowed character in command token"
+                }
+            }
+        }
+        return when (args[0]) {
+            "id" -> {
+                if (args.size == 1) null else "Invalid 'id' arguments"
+            }
+            "ps" -> {
+                if (args == listOf("ps", "-A", "-o", "NAME")) null else "Disallowed 'ps' template"
+            }
+            "dumpsys" -> {
+                if (args == listOf("dumpsys", "activity", "processes")) null else "Disallowed 'dumpsys' template"
+            }
+            "pidof" -> {
+                if (args.size == 2 && ProtectedPackages.isValidPackageName(args[1])) null else "Invalid 'pidof' package"
+            }
+            "am" -> {
+                if (args.size == 3 && args[1] == "force-stop" && ProtectedPackages.isValidPackageName(args[2])) {
+                    null
+                } else {
+                    "Disallowed 'am' command template"
+                }
+            }
+            "pm" -> {
+                if (args.size == 5 &&
+                    allowedPmOps.contains(args[1]) &&
+                    args[2] == "--user" &&
+                    userIdRegex.matches(args[3]) &&
+                    ProtectedPackages.isValidPackageName(args[4])
+                ) {
+                    null
+                } else {
+                    "Disallowed 'pm' command template"
+                }
+            }
+            else -> "Disallowed binary: ${args[0]}"
+        }
+    }
+
     suspend fun executeCommand(
         context: Context,
         args: List<String>,
         allowFallbackOnRootRevoked: Boolean = true
     ): CommandResult = withContext(Dispatchers.IO) {
-        if (args.isEmpty() || !allowedBinaries.contains(args[0])) {
-            val cmdText = args.joinToString(" ")
-            LogManager.logCommand(cmdText, false, CommandType.APP_API, "Disallowed or empty command")
-            return@withContext CommandResult(-1, "", "Disallowed or empty command", false, CommandType.APP_API, cmdText)
+        val cmdText = args.joinToString(" ")
+        val validationError = validateCommandTemplate(args)
+        if (validationError != null) {
+            LogManager.logCommand(cmdText, false, CommandType.APP_API, validationError)
+            return@withContext CommandResult(-1, "", validationError, false, CommandType.APP_API, cmdText)
         }
 
         val provider = detectProvider(context)
-        val cmdText = args.joinToString(" ")
 
         when (provider) {
             PrivilegeProvider.ROOT -> {
-                val joined = args.joinToString(" ")
-                val rootResult = runLocalProcess(listOf("su", "-c", joined), CMD_TIMEOUT_MS, CommandType.ROOT, log = false)
+                // Safe to join because every token was strictly validated by validateCommandTemplate
+                val rootResult = runLocalProcess(listOf("su", "-c", cmdText), CMD_TIMEOUT_MS, CommandType.ROOT, log = false)
 
                 if (!rootResult.isExitSuccess && allowFallbackOnRootRevoked) {
                     val stillRoot = probeRootBlocking()
@@ -446,7 +507,6 @@ object ShellExecutor {
             return CommandResult(-1, "", msg, false, CommandType.SHIZUKU, cmdText)
         }
 
-        // Primary official Shizuku mechanism: UserService AIDL Binder IPC
         val userService = getOrBindUserService(context)
         if (userService != null) {
             try {
@@ -470,7 +530,6 @@ object ShellExecutor {
             }
         }
 
-        // Secondary fallback only if UserService fails to bind on OEM Android 15/16 builds
         val fallbackRes = runViaIShizukuServiceFallback(args, cmdText)
         LogManager.logCommand(
             command = cmdText,
@@ -654,7 +713,14 @@ object ShellExecutor {
 
     fun readPackageState(context: Context, packageName: String): PackageStateSnapshot {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
-            return PackageStateSnapshot(false, false, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, false, false)
+            return PackageStateSnapshot(
+                presence = PackagePresence.UNKNOWN,
+                suspended = false,
+                enabledSetting = PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                isEnabled = false,
+                stopped = false,
+                errorMessage = "Invalid package name"
+            )
         }
         val pm = context.packageManager
         return try {
@@ -663,6 +729,14 @@ object ShellExecutor {
             val suspendedByApi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     pm.isPackageSuspended(packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    return PackageStateSnapshot(
+                        presence = PackagePresence.NOT_INSTALLED,
+                        suspended = false,
+                        enabledSetting = PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                        isEnabled = false,
+                        stopped = false
+                    )
                 } catch (_: Throwable) {
                     suspendedByFlag
                 }
@@ -672,14 +746,29 @@ object ShellExecutor {
             val enabledSetting = pm.getApplicationEnabledSetting(packageName)
             val stopped = (info.flags and ApplicationInfo.FLAG_STOPPED) != 0
             PackageStateSnapshot(
-                exists = true,
+                presence = PackagePresence.INSTALLED,
                 suspended = suspendedByFlag || suspendedByApi,
                 enabledSetting = enabledSetting,
                 isEnabled = info.enabled,
                 stopped = stopped
             )
-        } catch (_: Throwable) {
-            PackageStateSnapshot(false, false, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, false, false)
+        } catch (_: PackageManager.NameNotFoundException) {
+            PackageStateSnapshot(
+                presence = PackagePresence.NOT_INSTALLED,
+                suspended = false,
+                enabledSetting = PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                isEnabled = false,
+                stopped = false
+            )
+        } catch (t: Throwable) {
+            PackageStateSnapshot(
+                presence = PackagePresence.UNKNOWN,
+                suspended = false,
+                enabledSetting = PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                isEnabled = false,
+                stopped = false,
+                errorMessage = t.message ?: "PackageManager inspection error"
+            )
         }
     }
 
@@ -692,15 +781,26 @@ object ShellExecutor {
         }
 
         val before = readPackageState(context, packageName)
-        if (!before.exists) {
-            return VerifiedOpResult(false, message = "Package not installed: $packageName")
-        }
-        if (before.suspended) {
-            return VerifiedOpResult(
-                success = true,
-                skippedAlreadyInState = true,
-                message = "Already suspended before app action (preserved): $packageName"
-            )
+        when (before.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(false, packageNotInstalled = true, message = "Package not installed: $packageName")
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(
+                    false,
+                    stateUnknown = true,
+                    message = "Package state unknown before freeze ($packageName): ${before.errorMessage}"
+                )
+            }
+            PackagePresence.INSTALLED -> {
+                if (before.suspended) {
+                    return VerifiedOpResult(
+                        success = true,
+                        skippedAlreadyInState = true,
+                        message = "Already suspended before app action (preserved): $packageName"
+                    )
+                }
+            }
         }
 
         val provider = detectProvider(context)
@@ -708,12 +808,11 @@ object ShellExecutor {
             return VerifiedOpResult(false, privilegeLost = true, message = "No Root or Shizuku privilege available")
         }
 
-        // Stop running background services before suspending
         executeCommand(context, listOf("am", "force-stop", packageName))
 
         val suspendRes = executeCommand(context, listOf("pm", "suspend", "--user", "0", packageName))
         val after = readPackageState(context, packageName)
-        val verified = after.exists && after.suspended
+        val verified = after.presence == PackagePresence.INSTALLED && after.suspended
 
         return if (verified) {
             VerifiedOpResult(
@@ -723,10 +822,12 @@ object ShellExecutor {
             )
         } else {
             val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
-            val err = suspendRes.stderr.ifBlank { suspendRes.stdout.ifBlank { "PackageManager verification failed" } }
+            val err = suspendRes.stderr.ifBlank { suspendRes.stdout.ifBlank { after.errorMessage.ifBlank { "PackageManager verification failed" } } }
             VerifiedOpResult(
                 success = false,
                 privilegeLost = privLost,
+                packageNotInstalled = after.presence == PackagePresence.NOT_INSTALLED,
+                stateUnknown = after.presence == PackagePresence.UNKNOWN,
                 message = "Freeze failed for $packageName: $err"
             )
         }
@@ -741,19 +842,30 @@ object ShellExecutor {
         }
 
         val before = readPackageState(context, packageName)
-        if (!before.exists) {
-            return VerifiedOpResult(false, message = "Package not installed: $packageName")
-        }
-        if (!before.isEnabled ||
-            before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
-            before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER ||
-            before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
-        ) {
-            return VerifiedOpResult(
-                success = true,
-                skippedAlreadyInState = true,
-                message = "Already disabled before app action (preserved): $packageName"
-            )
+        when (before.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(false, packageNotInstalled = true, message = "Package not installed: $packageName")
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(
+                    false,
+                    stateUnknown = true,
+                    message = "Package state unknown before disable ($packageName): ${before.errorMessage}"
+                )
+            }
+            PackagePresence.INSTALLED -> {
+                if (!before.isEnabled ||
+                    before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+                    before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER ||
+                    before.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+                ) {
+                    return VerifiedOpResult(
+                        success = true,
+                        skippedAlreadyInState = true,
+                        message = "Already disabled before app action (preserved): $packageName"
+                    )
+                }
+            }
         }
 
         val provider = detectProvider(context)
@@ -763,7 +875,7 @@ object ShellExecutor {
 
         val disableRes = executeCommand(context, listOf("pm", "disable-user", "--user", "0", packageName))
         val after = readPackageState(context, packageName)
-        val verified = after.exists && !after.isEnabled
+        val verified = after.presence == PackagePresence.INSTALLED && !after.isEnabled
 
         return if (verified) {
             VerifiedOpResult(
@@ -773,10 +885,12 @@ object ShellExecutor {
             )
         } else {
             val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
-            val err = disableRes.stderr.ifBlank { disableRes.stdout.ifBlank { "PackageManager verification failed" } }
+            val err = disableRes.stderr.ifBlank { disableRes.stdout.ifBlank { after.errorMessage.ifBlank { "PackageManager verification failed" } } }
             VerifiedOpResult(
                 success = false,
                 privilegeLost = privLost,
+                packageNotInstalled = after.presence == PackagePresence.NOT_INSTALLED,
+                stateUnknown = after.presence == PackagePresence.UNKNOWN,
                 message = "Disable failed for $packageName: $err"
             )
         }
@@ -799,15 +913,30 @@ object ShellExecutor {
         }
 
         val current = readPackageState(context, packageName)
-        if (!current.exists) {
-            return VerifiedOpResult(false, message = "Package no longer installed: $packageName")
-        }
-        if (!current.suspended) {
-            return VerifiedOpResult(
-                success = true,
-                skippedAlreadyInState = true,
-                message = "Already unsuspended: $packageName"
-            )
+        when (current.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(
+                    success = false,
+                    packageNotInstalled = true,
+                    message = "Package no longer installed: $packageName"
+                )
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(
+                    success = false,
+                    stateUnknown = true,
+                    message = "Cannot verify state for $packageName (${current.errorMessage}); ownership preserved"
+                )
+            }
+            PackagePresence.INSTALLED -> {
+                if (!current.suspended) {
+                    return VerifiedOpResult(
+                        success = true,
+                        skippedAlreadyInState = true,
+                        message = "Already unsuspended: $packageName"
+                    )
+                }
+            }
         }
 
         val provider = detectProvider(context)
@@ -817,7 +946,7 @@ object ShellExecutor {
 
         val res = executeCommand(context, listOf("pm", "unsuspend", "--user", "0", packageName))
         val after = readPackageState(context, packageName)
-        val verified = after.exists && !after.suspended
+        val verified = after.presence == PackagePresence.INSTALLED && !after.suspended
 
         return if (verified) {
             VerifiedOpResult(
@@ -827,8 +956,14 @@ object ShellExecutor {
             )
         } else {
             val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
-            val err = res.stderr.ifBlank { res.stdout.ifBlank { "Restore verification failed" } }
-            VerifiedOpResult(false, privilegeLost = privLost, message = "Restore failed for $packageName: $err")
+            val err = res.stderr.ifBlank { res.stdout.ifBlank { after.errorMessage.ifBlank { "Restore verification failed" } } }
+            VerifiedOpResult(
+                success = false,
+                privilegeLost = privLost,
+                packageNotInstalled = after.presence == PackagePresence.NOT_INSTALLED,
+                stateUnknown = after.presence == PackagePresence.UNKNOWN,
+                message = "Restore failed for $packageName: $err"
+            )
         }
     }
 
@@ -851,15 +986,30 @@ object ShellExecutor {
         }
 
         val current = readPackageState(context, packageName)
-        if (!current.exists) {
-            return VerifiedOpResult(false, message = "Package no longer installed: $packageName")
-        }
-        if (current.isEnabled && current.enabledSetting == originalEnabledSetting) {
-            return VerifiedOpResult(
-                success = true,
-                skippedAlreadyInState = true,
-                message = "Already at original enabled setting: $packageName"
-            )
+        when (current.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(
+                    success = false,
+                    packageNotInstalled = true,
+                    message = "Package no longer installed: $packageName"
+                )
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(
+                    success = false,
+                    stateUnknown = true,
+                    message = "Cannot verify state for $packageName (${current.errorMessage}); ownership preserved"
+                )
+            }
+            PackagePresence.INSTALLED -> {
+                if (current.isEnabled && current.enabledSetting == originalEnabledSetting) {
+                    return VerifiedOpResult(
+                        success = true,
+                        skippedAlreadyInState = true,
+                        message = "Already at original enabled setting: $packageName"
+                    )
+                }
+            }
         }
 
         val provider = detectProvider(context)
@@ -871,7 +1021,7 @@ object ShellExecutor {
         if (originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
             res = executeCommand(context, listOf("pm", "default-state", "--user", "0", packageName))
             val checkAfterDefault = readPackageState(context, packageName)
-            if (!checkAfterDefault.isEnabled) {
+            if (checkAfterDefault.presence == PackagePresence.INSTALLED && !checkAfterDefault.isEnabled) {
                 res = executeCommand(context, listOf("pm", "enable", "--user", "0", packageName))
             }
         } else {
@@ -879,7 +1029,7 @@ object ShellExecutor {
         }
 
         val after = readPackageState(context, packageName)
-        val verified = after.exists && after.isEnabled &&
+        val verified = after.presence == PackagePresence.INSTALLED && after.isEnabled &&
             (after.enabledSetting == originalEnabledSetting ||
                 after.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
                 after.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
@@ -892,8 +1042,14 @@ object ShellExecutor {
             )
         } else {
             val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
-            val err = res.stderr.ifBlank { res.stdout.ifBlank { "Restore verification failed" } }
-            VerifiedOpResult(false, privilegeLost = privLost, message = "Restore failed for $packageName: $err")
+            val err = res.stderr.ifBlank { res.stdout.ifBlank { after.errorMessage.ifBlank { "Restore verification failed" } } }
+            VerifiedOpResult(
+                success = false,
+                privilegeLost = privLost,
+                packageNotInstalled = after.presence == PackagePresence.NOT_INSTALLED,
+                stateUnknown = after.presence == PackagePresence.UNKNOWN,
+                message = "Restore failed for $packageName: $err"
+            )
         }
     }
 
@@ -913,8 +1069,9 @@ object ShellExecutor {
 
         val afterState = readPackageState(context, packageName)
         val pidProbe = executeCommand(context, listOf("pidof", packageName))
-        val noPid = pidProbe.stdout.trim().isEmpty()
-        val verified = afterState.stopped || noPid
+        val confirmedNoPid = !pidProbe.timedOut && pidProbe.exitCode == 1 && pidProbe.stdout.trim().isEmpty()
+        val confirmedStoppedFlag = afterState.presence == PackagePresence.INSTALLED && afterState.stopped
+        val verified = confirmedStoppedFlag || confirmedNoPid
 
         return if (verified) {
             VerifiedOpResult(
@@ -923,7 +1080,7 @@ object ShellExecutor {
                 providerUsed = if (res.commandType == CommandType.ROOT) PrivilegeProvider.ROOT else PrivilegeProvider.SHIZUKU
             )
         } else {
-            VerifiedOpResult(false, message = "Process still alive after force-stop: $packageName")
+            VerifiedOpResult(false, message = "Process kill could not be verified: $packageName")
         }
     }
 
@@ -944,7 +1101,6 @@ object ShellExecutor {
         val protected = ProtectedPackages.getProtectedPackages(context)
         val runningCandidates = LinkedHashSet<String>()
 
-        // Probe running process names via `ps -A -o NAME` (standard toybox on Android 8+)
         val psRes = executeCommand(context, listOf("ps", "-A", "-o", "NAME"))
         if (psRes.isExitSuccess && psRes.stdout.isNotBlank()) {
             psRes.stdout.lineSequence().forEach { rawLine ->
@@ -956,7 +1112,6 @@ object ShellExecutor {
             return@withContext runningCandidates.toList()
         }
 
-        // Fallback probe if toybox `ps -A -o NAME` is unavailable
         val procRegex = Regex("ProcessRecord\\{[^}]*\\s([a-zA-Z0-9_\\.]+)(?::[^/\\s]+)?/")
         val dumpsysRes = executeCommand(context, listOf("dumpsys", "activity", "processes"))
         if (dumpsysRes.isExitSuccess && dumpsysRes.stdout.isNotBlank()) {
