@@ -19,8 +19,9 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
     @Keep
     constructor(context: Context) : this()
 
-    private val allowedBinaries = setOf("pm", "am", "dumpsys", "pidof", "ps", "id")
     private val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
+    private val userIdRegex = Regex("^[0-9]{1,5}$")
+    private val allowedPmOps = setOf("suspend", "unsuspend", "disable-user", "default-state", "enable")
 
     @Keep
     override fun destroy() {
@@ -50,9 +51,9 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
                 }
                 args.add(arg)
             }
-            val binary = args[0]
-            if (!allowedBinaries.contains(binary)) {
-                return buildJsonResult(-1, "", "Disallowed binary: $binary", false)
+            val validationError = validateCommandTemplate(args)
+            if (validationError != null) {
+                return buildJsonResult(-1, "", validationError, false)
             }
             runProcess(args, 10_000L)
         } catch (t: Throwable) {
@@ -62,7 +63,7 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
 
     @Keep
     override fun isProcessAlive(packageName: String?): Boolean {
-        if (packageName.isNullOrBlank() || !pkgRegex.matches(packageName)) {
+        if (packageName.isNullOrBlank() || !isValidPackage(packageName)) {
             return false
         }
         return try {
@@ -71,6 +72,48 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
             json.optInt("exitCode", -1) == 0 && json.optString("stdout", "").trim().isNotEmpty()
         } catch (t: Throwable) {
             false
+        }
+    }
+
+    private fun isValidPackage(pkg: String): Boolean {
+        return pkg.length <= 255 && pkgRegex.matches(pkg)
+    }
+
+    private fun validateCommandTemplate(args: List<String>): String? {
+        if (args.isEmpty()) return "Empty command"
+        return when (args[0]) {
+            "id" -> {
+                if (args.size == 1) null else "Invalid 'id' command arguments"
+            }
+            "ps" -> {
+                if (args == listOf("ps", "-A", "-o", "NAME")) null else "Disallowed 'ps' template"
+            }
+            "dumpsys" -> {
+                if (args == listOf("dumpsys", "activity", "processes")) null else "Disallowed 'dumpsys' template"
+            }
+            "pidof" -> {
+                if (args.size == 2 && isValidPackage(args[1])) null else "Invalid 'pidof' package"
+            }
+            "am" -> {
+                if (args.size == 3 && args[1] == "force-stop" && isValidPackage(args[2])) {
+                    null
+                } else {
+                    "Disallowed 'am' command template"
+                }
+            }
+            "pm" -> {
+                if (args.size == 5 &&
+                    allowedPmOps.contains(args[1]) &&
+                    args[2] == "--user" &&
+                    userIdRegex.matches(args[3]) &&
+                    isValidPackage(args[4])
+                ) {
+                    null
+                } else {
+                    "Disallowed 'pm' command template"
+                }
+            }
+            else -> "Disallowed binary: ${args[0]}"
         }
     }
 
@@ -147,15 +190,9 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
         } catch (t: Throwable) {
             buildJsonResult(-1, stdoutBuilder.toString(), t.message ?: "Process start failed", false)
         } finally {
-            try {
-                process?.inputStream?.close()
-            } catch (_: Throwable) {}
-            try {
-                process?.errorStream?.close()
-            } catch (_: Throwable) {}
-            try {
-                process?.outputStream?.close()
-            } catch (_: Throwable) {}
+            try { process?.inputStream?.close() } catch (_: Throwable) {}
+            try { process?.errorStream?.close() } catch (_: Throwable) {}
+            try { process?.outputStream?.close() } catch (_: Throwable) {}
         }
     }
 
