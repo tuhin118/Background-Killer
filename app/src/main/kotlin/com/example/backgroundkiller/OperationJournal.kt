@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 enum class OperationType {
@@ -60,7 +61,12 @@ object OperationJournal {
 
     private const val JOURNAL_FILE_NAME = "operation_journal.json"
     private const val JOURNAL_TMP_NAME = "operation_journal.json.tmp"
+    private const val JOURNAL_BAK_NAME = "operation_journal.json.bak"
+    private const val JOURNAL_BAK_TMP_NAME = "operation_journal.json.bak.tmp"
     private val lock = Any()
+
+    @Volatile
+    private var corruptionWarningMessage: String? = null
 
     private fun journalFile(context: Context): File {
         return File(context.applicationContext.filesDir, JOURNAL_FILE_NAME)
@@ -70,17 +76,92 @@ object OperationJournal {
         return File(context.applicationContext.filesDir, JOURNAL_TMP_NAME)
     }
 
-    private fun readRootLocked(context: Context): JSONObject {
-        val file = journalFile(context)
-        if (!file.exists()) {
-            return createEmptyRoot()
-        }
+    private fun backupFile(context: Context): File {
+        return File(context.applicationContext.filesDir, JOURNAL_BAK_NAME)
+    }
+
+    private fun backupTempFile(context: Context): File {
+        return File(context.applicationContext.filesDir, JOURNAL_BAK_TMP_NAME)
+    }
+
+    private fun isValidJournalSchema(json: JSONObject): Boolean {
+        return json.has("managedFrozen") &&
+            json.optJSONObject("managedFrozen") != null &&
+            json.has("managedDisabled") &&
+            json.optJSONObject("managedDisabled") != null
+    }
+
+    private fun readValidJsonFromFile(file: File): JSONObject? {
+        if (!file.exists() || file.length() == 0L) return null
         return try {
-            val raw = file.readText()
-            if (raw.isBlank()) createEmptyRoot() else JSONObject(raw)
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return null
+            val json = JSONObject(raw)
+            if (isValidJournalSchema(json)) json else null
         } catch (_: Throwable) {
-            createEmptyRoot()
+            null
         }
+    }
+
+    private fun writeFileSynced(file: File, content: String): Boolean {
+        return try {
+            FileOutputStream(file).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun quarantineFile(file: File, suffix: String) {
+        if (!file.exists()) return
+        try {
+            val quarantine = File(file.parentFile, "${file.name}.corrupt.$suffix")
+            if (!file.renameTo(quarantine)) {
+                file.copyTo(quarantine, overwrite = true)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readRootLocked(context: Context): JSONObject {
+        val dst = journalFile(context)
+        val bak = backupFile(context)
+        val tmp = tempFile(context)
+
+        readValidJsonFromFile(dst)?.let { return it }
+
+        readValidJsonFromFile(bak)?.let { recoveredFromBak ->
+            val warning = "Primary operation journal was unreadable; recovered from verified backup."
+            corruptionWarningMessage = warning
+            LogManager.addLog("> Warning: $warning")
+            writePrimaryOnlyAtomicLocked(context, recoveredFromBak)
+            return recoveredFromBak
+        }
+
+        readValidJsonFromFile(tmp)?.let { recoveredFromTmp ->
+            val warning = "Recovered interrupted journal state from pending temp file."
+            corruptionWarningMessage = warning
+            LogManager.addLog("> Warning: $warning")
+            writePrimaryOnlyAtomicLocked(context, recoveredFromTmp)
+            return recoveredFromTmp
+        }
+
+        val hadFilesOnDisk = dst.exists() || bak.exists() || tmp.exists()
+        if (hadFilesOnDisk) {
+            val ts = System.currentTimeMillis().toString()
+            quarantineFile(dst, ts)
+            quarantineFile(bak, ts)
+            quarantineFile(tmp, ts)
+            val warning = "Both journal and backup were corrupted. Preserved as corrupt files for inspection."
+            corruptionWarningMessage = warning
+            LogManager.addLog("> Error: $warning")
+        }
+
+        return createEmptyRoot()
     }
 
     private fun createEmptyRoot(): JSONObject {
@@ -91,16 +172,45 @@ object OperationJournal {
         }
     }
 
-    private fun writeRootAtomicLocked(context: Context, root: JSONObject) {
+    private fun writePrimaryOnlyAtomicLocked(context: Context, root: JSONObject): Boolean {
         val tmp = tempFile(context)
         val dst = journalFile(context)
-        tmp.writeText(root.toString())
-        if (dst.exists() && !dst.delete()) {
-            tmp.copyTo(dst, overwrite = true)
-            tmp.delete()
-        } else if (!tmp.renameTo(dst)) {
-            tmp.copyTo(dst, overwrite = true)
-            tmp.delete()
+        val payload = root.toString()
+
+        if (!writeFileSynced(tmp, payload)) {
+            return false
+        }
+        if (tmp.renameTo(dst)) {
+            return true
+        }
+        val copied = writeFileSynced(dst, payload)
+        try { tmp.delete() } catch (_: Throwable) {}
+        return copied
+    }
+
+    private fun writeRootAtomicLocked(context: Context, root: JSONObject) {
+        val dst = journalFile(context)
+        val bak = backupFile(context)
+        val bakTmp = backupTempFile(context)
+
+        val existingValidPrimary = readValidJsonFromFile(dst)
+        if (existingValidPrimary != null) {
+            if (writeFileSynced(bakTmp, existingValidPrimary.toString())) {
+                if (!bakTmp.renameTo(bak)) {
+                    writeFileSynced(bak, existingValidPrimary.toString())
+                    try { bakTmp.delete() } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        writePrimaryOnlyAtomicLocked(context, root)
+    }
+
+    fun consumeCorruptionWarning(): String? {
+        synchronized(lock) {
+            val msg = corruptionWarningMessage
+            corruptionWarningMessage = null
+            return msg
         }
     }
 
@@ -116,21 +226,28 @@ object OperationJournal {
             val frozenObj = root.optJSONObject("managedFrozen") ?: JSONObject()
             val disabledObj = root.optJSONObject("managedDisabled") ?: JSONObject()
             val now = System.currentTimeMillis()
+            var anyUnknownState = false
 
             legacyFrozen?.forEach { pkg ->
                 if (ProtectedPackages.isValidPackageName(pkg) && !frozenObj.has(pkg)) {
                     val state = ShellExecutor.readPackageState(appCtx, pkg)
-                    if (state.exists && state.suspended) {
-                        frozenObj.put(
-                            pkg,
-                            JSONObject().apply {
-                                put("packageName", pkg)
-                                put("originalSuspended", false)
-                                put("originalEnabledSetting", state.enabledSetting)
-                                put("appliedProvider", "LEGACY")
-                                put("updatedAt", now)
+                    when (state.presence) {
+                        PackagePresence.INSTALLED -> {
+                            if (state.suspended) {
+                                frozenObj.put(
+                                    pkg,
+                                    JSONObject().apply {
+                                        put("packageName", pkg)
+                                        put("originalSuspended", false)
+                                        put("originalEnabledSetting", state.enabledSetting)
+                                        put("appliedProvider", "LEGACY")
+                                        put("updatedAt", now)
+                                    }
+                                )
                             }
-                        )
+                        }
+                        PackagePresence.UNKNOWN -> anyUnknownState = true
+                        PackagePresence.NOT_INSTALLED -> {}
                     }
                 }
             }
@@ -138,17 +255,23 @@ object OperationJournal {
             legacyDisabled?.forEach { pkg ->
                 if (ProtectedPackages.isValidPackageName(pkg) && !disabledObj.has(pkg)) {
                     val state = ShellExecutor.readPackageState(appCtx, pkg)
-                    if (state.exists && !state.isEnabled) {
-                        disabledObj.put(
-                            pkg,
-                            JSONObject().apply {
-                                put("packageName", pkg)
-                                put("originalSuspended", state.suspended)
-                                put("originalEnabledSetting", PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
-                                put("appliedProvider", "LEGACY")
-                                put("updatedAt", now)
+                    when (state.presence) {
+                        PackagePresence.INSTALLED -> {
+                            if (!state.isEnabled) {
+                                disabledObj.put(
+                                    pkg,
+                                    JSONObject().apply {
+                                        put("packageName", pkg)
+                                        put("originalSuspended", state.suspended)
+                                        put("originalEnabledSetting", PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                                        put("appliedProvider", "LEGACY")
+                                        put("updatedAt", now)
+                                    }
+                                )
                             }
-                        )
+                        }
+                        PackagePresence.UNKNOWN -> anyUnknownState = true
+                        PackagePresence.NOT_INSTALLED -> {}
                     }
                 }
             }
@@ -157,7 +280,9 @@ object OperationJournal {
             root.put("managedDisabled", disabledObj)
             writeRootAtomicLocked(appCtx, root)
 
-            statePref.edit().remove("frozen_apps").remove("disabled_apps").apply()
+            if (!anyUnknownState) {
+                statePref.edit().remove("frozen_apps").remove("disabled_apps").apply()
+            }
         }
     }
 
@@ -193,7 +318,8 @@ object OperationJournal {
         error: String = "",
         providerUsed: PrivilegeProvider = PrivilegeProvider.NONE,
         originalSuspended: Boolean? = null,
-        originalEnabledSetting: Int? = null
+        originalEnabledSetting: Int? = null,
+        removeUninstalledFromManaged: Boolean = false
     ) {
         synchronized(lock) {
             val root = readRootLocked(context)
@@ -235,7 +361,6 @@ object OperationJournal {
                 jobJson.put("provider", providerUsed.name)
             }
 
-            // Cumulative ownership updates ONLY upon verified SUCCEEDED
             val frozenObj = root.optJSONObject("managedFrozen") ?: JSONObject()
             val disabledObj = root.optJSONObject("managedDisabled") ?: JSONObject()
 
@@ -271,6 +396,12 @@ object OperationJournal {
                     OperationType.RESTORE_DISABLE -> {
                         disabledObj.remove(packageName)
                     }
+                }
+            } else if (newStatus == ItemOpStatus.SKIPPED && removeUninstalledFromManaged) {
+                when (jobType) {
+                    OperationType.RESTORE_FREEZE -> frozenObj.remove(packageName)
+                    OperationType.RESTORE_DISABLE -> disabledObj.remove(packageName)
+                    else -> {}
                 }
             }
 
@@ -336,30 +467,6 @@ object OperationJournal {
         synchronized(lock) {
             val root = readRootLocked(context)
             return parseManagedMap(root.optJSONObject("managedDisabled"))
-        }
-    }
-
-    fun removeManagedFrozenIfNotSuspended(context: Context, packageName: String) {
-        synchronized(lock) {
-            val root = readRootLocked(context)
-            val frozenObj = root.optJSONObject("managedFrozen") ?: return
-            if (frozenObj.has(packageName)) {
-                frozenObj.remove(packageName)
-                root.put("managedFrozen", frozenObj)
-                writeRootAtomicLocked(context, root)
-            }
-        }
-    }
-
-    fun removeManagedDisabledIfEnabled(context: Context, packageName: String) {
-        synchronized(lock) {
-            val root = readRootLocked(context)
-            val disabledObj = root.optJSONObject("managedDisabled") ?: return
-            if (disabledObj.has(packageName)) {
-                disabledObj.remove(packageName)
-                root.put("managedDisabled", disabledObj)
-                writeRootAtomicLocked(context, root)
-            }
         }
     }
 
