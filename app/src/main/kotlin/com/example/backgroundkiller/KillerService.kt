@@ -3,156 +3,188 @@ package com.example.backgroundkiller
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import rikka.shizuku.Shizuku
-import java.io.BufferedReader
-import java.io.InputStreamReader
 
 class KillerService : Service() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
-    private val CHANNEL_ID = "BackgroundKillerChannel"
-    private val NOTIFICATION_ID = 1001
-    private val MY_PACKAGE_NAME = "com.example.backgroundkiller"
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var killerLoopJob: Job? = null
+
+    private val channelId = "BackgroundKillerChannel"
+    private val notificationId = 1001
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ShellExecutor.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // STOP অ্যাকশন হ্যান্ডেল করা
         if (intent?.action == "STOP") {
+            stopServiceCleanly()
+            return START_NOT_STICKY
+        }
+
+        if (!startForegroundSafely()) {
+            setRunningState(false)
+            LogManager.addLog("> Error: KillerService failed to start foreground.")
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val notification = createNotification()
-        startForeground(NOTIFICATION_ID, notification)
+        if (killerLoopJob?.isActive == true) {
+            LogManager.addLog("> Boost Engine already running (duplicate loop prevented).")
+            return START_STICKY
+        }
 
-        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("killer_running", true).apply()
+        setRunningState(true)
         LogManager.addLog("> Boost Engine Online.")
-        
         startKillerLoop()
 
         return START_STICKY
     }
 
     private fun startKillerLoop() {
-        serviceScope.launch {
-            while (true) {
+        killerLoopJob?.cancel()
+        killerLoopJob = serviceScope.launch {
+            while (isActive) {
                 try {
-                    val sharedPref: SharedPreferences = getSharedPreferences("WhitelistPrefs", MODE_PRIVATE)
-                    val whitelist: Set<String> = sharedPref.getStringSet("whitelist", HashSet<String>()) ?: HashSet()
+                    val provider = ShellExecutor.detectProvider(this@KillerService)
+                    if (provider == PrivilegeProvider.NONE) {
+                        LogManager.addLog("> Boost Engine paused/stopped: Root or Shizuku unavailable.")
+                        stopServiceCleanly()
+                        break
+                    }
 
-                    val runningApps = getThirdPartyPackages()
-                    
+                    val whitelist = HashSet(
+                        getSharedPreferences("WhitelistPrefs", MODE_PRIVATE)
+                            .getStringSet("whitelist", emptySet()) ?: emptySet()
+                    )
+
+                    val runningApps = ShellExecutor.getRunningThirdPartyPackages(this@KillerService)
+                    var killedCount = 0
+
                     for (pkg in runningApps) {
-                        if (pkg != MY_PACKAGE_NAME && !whitelist.contains(pkg)) {
-                            killApp(pkg)
+                        if (!isActive) break
+                        if (!whitelist.contains(pkg) && !ProtectedPackages.isProtected(this@KillerService, pkg)) {
+                            val result = ShellExecutor.forceStopPackage(this@KillerService, pkg)
+                            if (result.privilegeLost) {
+                                LogManager.addLog("> Privilege lost during RAM clean. Stopping KillerService.")
+                                stopServiceCleanly()
+                                return@launch
+                            }
+                            if (result.success) {
+                                killedCount++
+                            }
                         }
                     }
 
-                } catch (e: Exception) {
-                    Log.e("KillerService", "Error: ${e.message}")
+                    if (killedCount > 0) {
+                        LogManager.addLog("> RAM Cleaner cycle finished: $killedCount running app(s) stopped.")
+                    }
+                } catch (e: Throwable) {
+                    LogManager.addLog("> KillerService error: ${e.message ?: "Unknown"}")
                 }
 
-                delay(30000) // ৩০ সেকেন্ড পর পর চেক করবে
+                delay(30_000L)
             }
         }
     }
 
-    private fun getThirdPartyPackages(): List<String> {
-        val packages = mutableListOf<String>()
-        try {
-            val process = if (isRootAvailable()) {
-                Runtime.getRuntime().exec("su -c pm list packages -3")
-            } else {
-                val method = Shizuku::class.java.getDeclaredMethod(
-                    "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
-                )
-                method.isAccessible = true
-                method.invoke(null, arrayOf("sh", "-c", "pm list packages -3"), null, null) as Process
-            }
-
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                packages.add(line!!.replace("package:", "").trim())
-            }
-        } catch (e: Exception) {
-            Log.e("KillerService", "Failed packages: ${e.message}")
-        }
-        return packages
-    }
-
-    private fun killApp(packageName: String) {
-        try {
-            if (isRootAvailable()) {
-                Runtime.getRuntime().exec("su -c am force-stop $packageName")
-                LogManager.addLog("> Killed (Root): $packageName")
-            } else if (Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                val method = Shizuku::class.java.getDeclaredMethod(
-                    "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
-                )
-                method.isAccessible = true
-                method.invoke(null, arrayOf("sh", "-c", "am force-stop $packageName"), null, null)
-                LogManager.addLog("> Killed (Shizuku): $packageName")
-            }
-        } catch (e: Exception) {
-            Log.e("KillerService", "Failed kill: ${e.message}")
-        }
-    }
-
-    private fun isRootAvailable(): Boolean {
-        return try {
-            Runtime.getRuntime().exec("su -c id").waitFor() == 0
-        } catch (e: Exception) {
-            false
-        }
+    private fun setRunningState(running: Boolean) {
+        getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("killer_running", running)
+            .apply()
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val serviceChannel = NotificationChannel(
-                CHANNEL_ID,
+                channelId,
                 "Background Killer Service",
                 NotificationManager.IMPORTANCE_LOW
             )
             val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(serviceChannel)
+            manager?.createNotificationChannel(serviceChannel)
         }
     }
 
     private fun createNotification(): Notification {
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-        builder.setContentTitle("Background Killer is Active")
-        builder.setContentText("Killing background apps to boost your game.")
-        builder.setSmallIcon(android.R.drawable.ic_menu_close_clear_cancel)
-        builder.setPriority(NotificationCompat.PRIORITY_LOW)
-        builder.setOngoing(true)
-        return builder.build()
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Background Killer is Active")
+            .setContentText("Monitoring and stopping background third-party processes.")
+            .setSmallIcon(android.R.drawable.ic_menu_close_clear_cancel)
+            .setContentIntent(pendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startForegroundSafely(): Boolean {
+        return try {
+            val notification = createNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    notificationId,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(notificationId, notification)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun stopServiceCleanly() {
+        killerLoopJob?.cancel()
+        killerLoopJob = null
+        setRunningState(false)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Throwable) {
+        }
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        super.onDestroy()
-        getSharedPreferences("ServiceState", Context.MODE_PRIVATE).edit().putBoolean("killer_running", false).apply()
+        killerLoopJob?.cancel()
+        killerLoopJob = null
+        setRunningState(false)
         serviceScope.cancel()
         LogManager.addLog("> Boost Engine Offline.")
+        super.onDestroy()
     }
 }
