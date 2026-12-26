@@ -211,16 +211,30 @@ class AppOperationService : Service() {
             return
         }
 
-        val journalItems = candidates.map { app ->
+        val journalItems = candidates.mapNotNull { app ->
             val snap = ShellExecutor.readPackageState(this, app.packageName)
-            JournalItem(
-                packageName = app.packageName,
-                targetOp = OperationType.FREEZE,
-                status = ItemOpStatus.PENDING,
-                originalSuspended = snap.suspended,
-                originalEnabledSetting = snap.enabledSetting,
-                error = ""
+            if (snap.presence == PackagePresence.NOT_INSTALLED) {
+                null
+            } else {
+                JournalItem(
+                    packageName = app.packageName,
+                    targetOp = OperationType.FREEZE,
+                    status = ItemOpStatus.PENDING,
+                    originalSuspended = snap.suspended,
+                    originalEnabledSetting = snap.enabledSetting,
+                    error = ""
+                )
+            }
+        }
+
+        if (journalItems.isEmpty()) {
+            _uiState.value = OperationUiState(
+                isRunning = false,
+                isDone = true,
+                jobType = OperationType.FREEZE,
+                statusMessage = "No eligible installed apps to freeze"
             )
+            return
         }
 
         val job = OperationJournal.startNewJob(this, OperationType.FREEZE, provider, journalItems)
@@ -299,16 +313,30 @@ class AppOperationService : Service() {
             return
         }
 
-        val journalItems = candidates.map { app ->
+        val journalItems = candidates.mapNotNull { app ->
             val snap = ShellExecutor.readPackageState(this, app.packageName)
-            JournalItem(
-                packageName = app.packageName,
-                targetOp = OperationType.DISABLE,
-                status = ItemOpStatus.PENDING,
-                originalSuspended = snap.suspended,
-                originalEnabledSetting = snap.enabledSetting,
-                error = ""
+            if (snap.presence == PackagePresence.NOT_INSTALLED) {
+                null
+            } else {
+                JournalItem(
+                    packageName = app.packageName,
+                    targetOp = OperationType.DISABLE,
+                    status = ItemOpStatus.PENDING,
+                    originalSuspended = snap.suspended,
+                    originalEnabledSetting = snap.enabledSetting,
+                    error = ""
+                )
+            }
+        }
+
+        if (journalItems.isEmpty()) {
+            _uiState.value = OperationUiState(
+                isRunning = false,
+                isDone = true,
+                jobType = OperationType.DISABLE,
+                statusMessage = "No eligible installed apps to disable"
             )
+            return
         }
 
         val job = OperationJournal.startNewJob(this, OperationType.DISABLE, provider, journalItems)
@@ -423,38 +451,73 @@ class AppOperationService : Service() {
             )
             updateNotification("${job.jobType.name}: $appName (${processed + 1}/$total)")
 
-            // Pre-check actual state to avoid duplicate commands after interruption/timeout
             val currentSnap = ShellExecutor.readPackageState(this, item.packageName)
+
+            if (currentSnap.presence == PackagePresence.UNKNOWN) {
+                failed++
+                processed++
+                val msg = "Package state unknown for ${item.packageName}: ${currentSnap.errorMessage}; ownership preserved"
+                OperationJournal.updateJobItemResult(
+                    context = this,
+                    jobId = job.jobId,
+                    packageName = item.packageName,
+                    newStatus = ItemOpStatus.FAILED,
+                    error = msg
+                )
+                LogManager.addLog("> Failed: $msg")
+                _uiState.value = _uiState.value.copy(
+                    processedCount = processed,
+                    failedCount = failed
+                )
+                continue
+            }
+
+            if (currentSnap.presence == PackagePresence.NOT_INSTALLED) {
+                skipped++
+                processed++
+                val isRestore = job.jobType == OperationType.RESTORE_FREEZE ||
+                    job.jobType == OperationType.RESTORE_DISABLE
+                val msg = "Package not installed (uninstalled): ${item.packageName}"
+                OperationJournal.updateJobItemResult(
+                    context = this,
+                    jobId = job.jobId,
+                    packageName = item.packageName,
+                    newStatus = ItemOpStatus.SKIPPED,
+                    error = msg,
+                    removeUninstalledFromManaged = isRestore
+                )
+                LogManager.addLog("> Skipped: $msg")
+                _uiState.value = _uiState.value.copy(
+                    processedCount = processed,
+                    skippedCount = skipped
+                )
+                continue
+            }
+
             val alreadyMatchesTarget = when (job.jobType) {
-                OperationType.FREEZE -> currentSnap.exists && currentSnap.suspended && !item.originalSuspended
-                OperationType.DISABLE -> currentSnap.exists && !currentSnap.isEnabled &&
+                OperationType.FREEZE -> currentSnap.suspended && !item.originalSuspended
+                OperationType.DISABLE -> !currentSnap.isEnabled &&
                     (item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT ||
                         item.originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED)
-                OperationType.RESTORE_FREEZE -> !currentSnap.exists || !currentSnap.suspended
-                OperationType.RESTORE_DISABLE -> !currentSnap.exists || currentSnap.isEnabled
+                OperationType.RESTORE_FREEZE -> !currentSnap.suspended
+                OperationType.RESTORE_DISABLE -> currentSnap.isEnabled &&
+                    (currentSnap.enabledSetting == item.originalEnabledSetting ||
+                        currentSnap.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                        currentSnap.enabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
             }
 
             if (alreadyMatchesTarget) {
                 val provider = ShellExecutor.detectProvider(this)
-                if (job.jobType == OperationType.FREEZE || job.jobType == OperationType.DISABLE) {
-                    OperationJournal.updateJobItemResult(
-                        context = this,
-                        jobId = job.jobId,
-                        packageName = item.packageName,
-                        newStatus = ItemOpStatus.SUCCEEDED,
-                        providerUsed = provider
-                    )
-                    succeeded++
-                } else {
-                    OperationJournal.updateJobItemResult(
-                        context = this,
-                        jobId = job.jobId,
-                        packageName = item.packageName,
-                        newStatus = ItemOpStatus.SUCCEEDED,
-                        providerUsed = provider
-                    )
-                    succeeded++
-                }
+                OperationJournal.updateJobItemResult(
+                    context = this,
+                    jobId = job.jobId,
+                    packageName = item.packageName,
+                    newStatus = ItemOpStatus.SUCCEEDED,
+                    providerUsed = provider,
+                    originalSuspended = item.originalSuspended,
+                    originalEnabledSetting = item.originalEnabledSetting
+                )
+                succeeded++
                 processed++
                 _uiState.value = _uiState.value.copy(
                     processedCount = processed,
@@ -486,7 +549,30 @@ class AppOperationService : Service() {
             }
 
             processed++
-            if (result.skippedAlreadyInState || result.blockedByPolicy) {
+            if (result.stateUnknown) {
+                failed++
+                OperationJournal.updateJobItemResult(
+                    context = this,
+                    jobId = job.jobId,
+                    packageName = item.packageName,
+                    newStatus = ItemOpStatus.FAILED,
+                    error = result.message
+                )
+                LogManager.addLog("> Failed: ${result.message}")
+            } else if (result.packageNotInstalled) {
+                skipped++
+                val isRestore = job.jobType == OperationType.RESTORE_FREEZE ||
+                    job.jobType == OperationType.RESTORE_DISABLE
+                OperationJournal.updateJobItemResult(
+                    context = this,
+                    jobId = job.jobId,
+                    packageName = item.packageName,
+                    newStatus = ItemOpStatus.SKIPPED,
+                    error = result.message,
+                    removeUninstalledFromManaged = isRestore
+                )
+                LogManager.addLog("> Skipped: ${result.message}")
+            } else if (result.skippedAlreadyInState || result.blockedByPolicy) {
                 skipped++
                 OperationJournal.updateJobItemResult(
                     context = this,
