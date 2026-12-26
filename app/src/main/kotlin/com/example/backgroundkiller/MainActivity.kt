@@ -121,6 +121,7 @@ fun MainApp(shizukuEventTick: Int) {
 
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
     var interruptedJob by remember { mutableStateOf<ActiveJobRecord?>(null) }
+    var journalWarning by remember { mutableStateOf<String?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -147,16 +148,19 @@ fun MainApp(shizukuEventTick: Int) {
             }
         }
 
-        val recovered = withContext(Dispatchers.IO) {
+        val startupCheck = withContext(Dispatchers.IO) {
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
             OperationJournal.markInterruptedIfNotRunning(context, AppOperationService.isServiceRunning)
-            if (OperationJournal.hasPendingRecovery(context)) {
+            val warning = OperationJournal.consumeCorruptionWarning()
+            val pending = if (OperationJournal.hasPendingRecovery(context)) {
                 OperationJournal.getActiveJob(context)
             } else {
                 null
             }
+            Pair(pending, warning)
         }
-        interruptedJob = recovered
+        interruptedJob = startupCheck.first
+        journalWarning = startupCheck.second
 
         UpdateChecker.checkForUpdate(context) { version, url ->
             newVersion = version
@@ -169,9 +173,87 @@ fun MainApp(shizukuEventTick: Int) {
         currentScreen = "dashboard"
     }
 
+    fun launchInterruptedAction(actionName: String, targetScreen: String, actionLabel: String) {
+        scope.launch {
+            val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+            when (priv) {
+                PrivilegeStatus.ROOT_ACTIVE, PrivilegeStatus.SHIZUKU_CONNECTED -> {
+                    val intent = Intent(context, AppOperationService::class.java).apply {
+                        action = actionName
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
+                        currentScreen = targetScreen
+                    } catch (e: Throwable) {
+                        Toast.makeText(context, "Failed to start service: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> {
+                    try {
+                        if (ShellExecutor.isShizukuBinderAlive()) {
+                            Shizuku.requestPermission(1)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    Toast.makeText(
+                        context,
+                        "Grant Shizuku permission to $actionLabel",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                PrivilegeStatus.UNAVAILABLE -> {
+                    Toast.makeText(
+                        context,
+                        "Root or Shizuku required to $actionLabel",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    journalWarning?.let { warnText ->
+        AlertDialog(
+            onDismissRequest = { journalWarning = null },
+            title = {
+                Text(
+                    text = "Journal Recovery Notice",
+                    color = neonRed,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = warnText,
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { journalWarning = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = neonCyan)
+                ) {
+                    Text("OK", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            containerColor = cardColor
+        )
+    }
+
     interruptedJob?.let { job ->
         val pendingCount = job.items.count { it.status == ItemOpStatus.PENDING }
         val completedCount = job.items.count { it.status == ItemOpStatus.SUCCEEDED }
+        val targetScreen = when (job.jobType) {
+            OperationType.FREEZE, OperationType.RESTORE_FREEZE -> "freeze"
+            OperationType.DISABLE, OperationType.RESTORE_DISABLE -> "disable"
+        }
         AlertDialog(
             onDismissRequest = { interruptedJob = null },
             title = {
@@ -194,33 +276,11 @@ fun MainApp(shizukuEventTick: Int) {
                 Button(
                     onClick = {
                         interruptedJob = null
-                        scope.launch {
-                            val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
-                            if (priv == PrivilegeStatus.ROOT_ACTIVE || priv == PrivilegeStatus.SHIZUKU_CONNECTED) {
-                                val intent = Intent(context, AppOperationService::class.java).apply {
-                                    action = AppOperationService.ACTION_RESUME_JOB
-                                }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    context.startForegroundService(intent)
-                                } else {
-                                    context.startService(intent)
-                                }
-                                currentScreen = when (job.jobType) {
-                                    OperationType.FREEZE, OperationType.RESTORE_FREEZE -> "freeze"
-                                    OperationType.DISABLE, OperationType.RESTORE_DISABLE -> "disable"
-                                }
-                            } else if (priv == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
-                                try {
-                                    if (ShellExecutor.isShizukuBinderAlive()) {
-                                        Shizuku.requestPermission(1)
-                                    }
-                                } catch (_: Throwable) {
-                                }
-                                Toast.makeText(context, "Grant Shizuku permission to resume", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, "Root or Shizuku required to resume", Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                        launchInterruptedAction(
+                            actionName = AppOperationService.ACTION_RESUME_JOB,
+                            targetScreen = targetScreen,
+                            actionLabel = "resume"
+                        )
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = neonGreen)
                 ) {
@@ -233,27 +293,16 @@ fun MainApp(shizukuEventTick: Int) {
                         TextButton(
                             onClick = {
                                 interruptedJob = null
-                                scope.launch {
-                                    val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
-                                    if (priv == PrivilegeStatus.ROOT_ACTIVE || priv == PrivilegeStatus.SHIZUKU_CONNECTED) {
-                                        val restoreAction = if (job.jobType == OperationType.FREEZE) {
-                                            AppOperationService.ACTION_RESTORE_FREEZE
-                                        } else {
-                                            AppOperationService.ACTION_RESTORE_DISABLE
-                                        }
-                                        val intent = Intent(context, AppOperationService::class.java).apply {
-                                            action = restoreAction
-                                        }
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                            context.startForegroundService(intent)
-                                        } else {
-                                            context.startService(intent)
-                                        }
-                                        currentScreen = if (job.jobType == OperationType.FREEZE) "freeze" else "disable"
-                                    } else {
-                                        Toast.makeText(context, "Root or Shizuku required to restore", Toast.LENGTH_SHORT).show()
-                                    }
+                                val restoreAction = if (job.jobType == OperationType.FREEZE) {
+                                    AppOperationService.ACTION_RESTORE_FREEZE
+                                } else {
+                                    AppOperationService.ACTION_RESTORE_DISABLE
                                 }
+                                launchInterruptedAction(
+                                    actionName = restoreAction,
+                                    targetScreen = targetScreen,
+                                    actionLabel = "restore"
+                                )
                             }
                         ) {
                             Text("RESTORE", color = neonRed)
