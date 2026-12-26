@@ -17,9 +17,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,11 +43,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
@@ -60,13 +60,7 @@ import rikka.shizuku.Shizuku
 fun AppSelectorScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    val bgColor = Color(0xFF0A0A0A)
-    val cardBgColor = Color(0xFF151515)
-    val textColor = Color(0xFFAAAAAA)
-    val neonGreen = Color(0xFF39FF14)
-    val neonRed = Color(0xFFFF3131)
-    val neonCyan = Color(0xFF00FFFF)
+    val palette = LocalAppPalette.current
 
     val sharedPref = remember { context.getSharedPreferences("WhitelistPrefs", Context.MODE_PRIVATE) }
     val statePref = remember { context.getSharedPreferences("ServiceState", Context.MODE_PRIVATE) }
@@ -135,34 +129,39 @@ fun AppSelectorScreen(onBack: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgColor)
+            .background(palette.background)
+            .systemBarsPadding()
             .padding(horizontal = 16.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "< BACK",
-                color = neonCyan,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentCyan,
+                fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.clickable { onBack() }
             )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = "RAM CLEANER [${if (isKillerRunning) "ACTIVE" else "OFF"}]",
-                color = if (isKillerRunning) neonGreen else neonRed,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold
+                color = if (isKillerRunning) palette.accentGreen else palette.accentRed,
+                fontFamily = palette.fontFamily,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
         Text(
             text = "Selected apps will NOT be killed. Shizuku, Launcher & Keyboard are auto-protected.",
-            color = textColor,
-            fontFamily = FontFamily.Monospace,
+            color = palette.textSecondary,
+            fontFamily = palette.fontFamily,
             fontSize = 11.sp,
             modifier = Modifier.padding(bottom = 8.dp)
         )
@@ -170,8 +169,8 @@ fun AppSelectorScreen(onBack: () -> Unit) {
         statusError?.let { err ->
             Text(
                 text = err,
-                color = neonRed,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentRed,
+                fontFamily = palette.fontFamily,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
@@ -183,18 +182,19 @@ fun AppSelectorScreen(onBack: () -> Unit) {
             label = {
                 Text(
                     text = "Search apps...",
-                    color = textColor,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
                     fontSize = 12.sp
                 )
             },
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = neonGreen,
-                unfocusedBorderColor = Color.DarkGray,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White
+                focusedBorderColor = palette.accentGreen,
+                unfocusedBorderColor = palette.borderSubtle,
+                focusedTextColor = palette.textPrimary,
+                unfocusedTextColor = palette.textPrimary,
+                cursorColor = palette.accentGreen
             ),
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(palette.cardCorner),
             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
         )
 
@@ -222,11 +222,11 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(cardBgColor, RoundedCornerShape(8.dp))
+                        .background(palette.surface, RoundedCornerShape(palette.cardCorner))
                         .border(
                             1.dp,
-                            if (isChecked) neonGreen else Color.DarkGray,
-                            RoundedCornerShape(8.dp)
+                            if (isChecked) palette.accentGreen else palette.borderSubtle,
+                            RoundedCornerShape(palette.cardCorner)
                         )
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -246,22 +246,26 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                             Box(modifier = Modifier.size(32.dp))
                         }
                         Spacer(modifier = Modifier.width(12.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = appName,
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp
+                                color = palette.textPrimary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = app.packageName,
-                                color = textColor,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp
+                                color = palette.textSecondary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-
+                    Spacer(modifier = Modifier.width(8.dp))
                     Switch(
                         checked = isChecked,
                         onCheckedChange = { checked ->
@@ -274,10 +278,10 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                             sharedPref.edit().putStringSet("whitelist", newWhitelist).apply()
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.Black,
-                            checkedTrackColor = neonGreen,
-                            uncheckedThumbColor = textColor,
-                            uncheckedTrackColor = Color.DarkGray
+                            checkedThumbColor = palette.onAccentGreen,
+                            checkedTrackColor = palette.accentGreen,
+                            uncheckedThumbColor = palette.textSecondary,
+                            uncheckedTrackColor = palette.surfaceAlt
                         )
                     )
                 }
@@ -324,15 +328,17 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                         }
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = neonGreen),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.weight(1f).height(45.dp)
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen),
+                shape = RoundedCornerShape(palette.cardCorner),
+                modifier = Modifier.weight(1f).heightIn(min = 45.dp)
             ) {
                 Text(
                     text = "START",
-                    color = Color.Black,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    color = palette.onAccentGreen,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -343,15 +349,17 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                     isKillerRunning = false
                     LogManager.addLog("> RAM Cleaner Stopped.")
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = neonRed),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.weight(1f).height(45.dp)
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentRed),
+                shape = RoundedCornerShape(palette.cardCorner),
+                modifier = Modifier.weight(1f).heightIn(min = 45.dp)
             ) {
                 Text(
                     text = "STOP",
-                    color = Color.White,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold
+                    color = palette.onAccentRed,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
