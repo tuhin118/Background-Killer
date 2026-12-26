@@ -2,23 +2,23 @@
 
 package com.example.backgroundkiller
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -26,11 +26,21 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import rikka.shizuku.Shizuku
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 class ToolboxService : Service() {
 
+    companion object {
+        private const val CHANNEL_ID = "ToolboxChannel"
+        private const val NOTIFICATION_ID = 3
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var windowManager: WindowManager
     private var floatingIcon: TextView? = null
     private var menuRootView: FrameLayout? = null
@@ -41,9 +51,6 @@ class ToolboxService : Service() {
     private var initialTouchX = 0f
     private var initialTouchY = 0f
     private var isDragging = false
-    private var isRooted: Boolean? = null
-
-    private val CHANNEL_ID = "ToolboxChannel"
 
     private val bgColor = Color.parseColor("#F00A0A0A")
     private val cardColor = Color.parseColor("#1A1A1A")
@@ -51,79 +58,91 @@ class ToolboxService : Service() {
     private val neonCyan = Color.parseColor("#00FFFF")
     private val neonRed = Color.parseColor("#FF3131")
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        createNotificationChannel()
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Gaming Toolbox Active")
-            .setSmallIcon(android.R.drawable.ic_menu_manage)
-            .build()
-        startForeground(3, notification)
-        
-        if (floatingIcon == null) {
-            createFloatingIcon()
-        }
-        
-        return START_STICKY
-    }
-
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        checkRootAsync()
+        createNotificationChannel()
+        ShellExecutor.init(this)
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(CHANNEL_ID, "Gaming Toolbox", NotificationManager.IMPORTANCE_LOW)
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!Settings.canDrawOverlays(this)) {
+            LogManager.addLog("> Error: Overlay permission missing for Toolbox.")
+            stopToolboxCleanly()
+            return START_NOT_STICKY
         }
+
+        if (!startForegroundSafely()) {
+            stopToolboxCleanly()
+            return START_NOT_STICKY
+        }
+
+        if (floatingIcon == null) {
+            if (!createFloatingIcon()) {
+                stopToolboxCleanly()
+            }
+        }
+
+        return START_STICKY
     }
 
     private fun getRoundedBackground(color: Int, radius: Float): GradientDrawable {
-        val drawable = GradientDrawable()
-        drawable.setColor(color)
-        drawable.cornerRadius = radius
-        return drawable
-    }
-
-    private fun checkRootAsync() {
-        Thread {
-            isRooted = try {
-                Runtime.getRuntime().exec("su -c id").waitFor() == 0
-            } catch (e: Exception) { false }
-        }.start()
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radius
+        }
     }
 
     private fun isCrosshairRunning(): Boolean {
-        return getSharedPreferences("ServiceState", Context.MODE_PRIVATE).getBoolean("crosshair_running", false)
+        return getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
+            .getBoolean("crosshair_running", false)
     }
 
-    private fun createFloatingIcon() {
+    private fun dpToPx(dp: Float): Int {
+        return (dp * resources.displayMetrics.density).toInt()
+    }
+
+    private fun getPanelWidthPx(preferredDp: Float): Int {
+        val screenWidth = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.currentWindowMetrics.bounds.width()
+        } else {
+            resources.displayMetrics.widthPixels
+        }
+        val maxAllowed = (screenWidth * 0.85f).toInt()
+        return dpToPx(preferredDp).coerceAtMost(maxAllowed).coerceAtLeast(dpToPx(220f))
+    }
+
+    private fun createFloatingIcon(): Boolean {
         val icon = TextView(this).apply {
             text = "⚙️"
             textSize = 18f
             setTextColor(neonGreen)
-            background = getRoundedBackground(Color.parseColor("#E6000000"), 50f)
-            setPadding(16, 12, 16, 12)
+            background = getRoundedBackground(Color.parseColor("#E6000000"), dpToPx(24f).toFloat())
+            val padH = dpToPx(10f)
+            val padV = dpToPx(8f)
+            setPadding(padH, padV, padH, padV)
             setTypeface(Typeface.DEFAULT_BOLD)
         }
-        floatingIcon = icon
 
-        layoutParamsIcon = WindowManager.LayoutParams(
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 100
-            y = 200
+            x = dpToPx(32f)
+            y = dpToPx(80f)
         }
 
         icon.setOnTouchListener { _, event ->
-            val params = layoutParamsIcon!!
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -139,7 +158,12 @@ class ToolboxService : Service() {
                     if (abs(dx) > 10 || abs(dy) > 10) isDragging = true
                     params.x = initialX + dx
                     params.y = initialY + dy
-                    windowManager.updateViewLayout(icon, params)
+                    if (icon.isAttachedToWindow) {
+                        try {
+                            windowManager.updateViewLayout(icon, params)
+                        } catch (_: Throwable) {
+                        }
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -152,11 +176,20 @@ class ToolboxService : Service() {
             }
         }
 
-        windowManager.addView(icon, layoutParamsIcon)
+        return try {
+            windowManager.addView(icon, params)
+            floatingIcon = icon
+            layoutParamsIcon = params
+            true
+        } catch (_: Throwable) {
+            floatingIcon = null
+            layoutParamsIcon = null
+            false
+        }
     }
 
     private fun openToolboxMenu() {
-        if (menuRootView != null) return
+        if (menuRootView != null || !Settings.canDrawOverlays(this)) return
 
         val rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#40000000"))
@@ -166,14 +199,18 @@ class ToolboxService : Service() {
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = getRoundedBackground(bgColor, 20f)
-            setPadding(20, 20, 20, 20)
+            background = getRoundedBackground(bgColor, dpToPx(12f).toFloat())
+            val pad = dpToPx(14f)
+            setPadding(pad, pad, pad, pad)
             isClickable = true
         }
 
-        val panelWidth = (resources.displayMetrics.widthPixels * 0.45).toInt()
-        val panelParams = FrameLayout.LayoutParams(panelWidth, FrameLayout.LayoutParams.WRAP_CONTENT)
-        panelParams.gravity = Gravity.CENTER
+        val panelParams = FrameLayout.LayoutParams(
+            getPanelWidthPx(250f),
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
         panel.layoutParams = panelParams
 
         val headerTitle = TextView(this).apply {
@@ -181,7 +218,7 @@ class ToolboxService : Service() {
             setTextColor(neonGreen)
             textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, dpToPx(6f))
         }
         panel.addView(headerTitle)
 
@@ -194,26 +231,40 @@ class ToolboxService : Service() {
 
         val moveAimBtn = createMenuButton("✥  MOVE AIM POSITION", neonCyan)
         moveAimBtn.setOnClickListener {
-            val intent = Intent(this, CrosshairMoverService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+            try {
+                val intent = Intent(this, CrosshairMoverService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent)
+                } else {
+                    startService(intent)
+                }
+            } catch (_: Throwable) {
+            }
             closeMenu()
         }
         panel.addView(moveAimBtn)
 
         val fpsPref = getSharedPreferences("FpsPrefs", Context.MODE_PRIVATE)
-        var isFpsOn = fpsPref.getBoolean("fps_boost", false)
-        val fpsBtn = createMenuButton(if (isFpsOn) "🔥 FPS BOOST: ON" else "🔥 FPS BOOST: OFF", neonGreen)
+        if (fpsPref.getBoolean("fps_boost", false)) {
+            fpsPref.edit().putBoolean("fps_boost", false).apply()
+        }
+
+        val fpsBtn = createMenuButton("🔥 THERMAL MODE (PHASE 2A)", neonCyan)
         fpsBtn.setOnClickListener {
-            isFpsOn = !isFpsOn
-            val cmd = if (isFpsOn) "settings put global thermal_throttling_enabled 0" else "settings put global thermal_throttling_enabled 1"
-            executeShellCommand(cmd,
-                onSuccess = {
-                    fpsPref.edit().putBoolean("fps_boost", isFpsOn).apply()
-                    fpsBtn.text = if (isFpsOn) "🔥 FPS BOOST: ON" else "🔥 FPS BOOST: OFF"
-                    Toast.makeText(this, "FPS Boost: ${if (isFpsOn) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
-                },
-                onError = { Toast.makeText(this, "❌ Failed: $it", Toast.LENGTH_SHORT).show() }
-            )
+            serviceScope.launch {
+                val status = ShellExecutor.getPrivilegeStatus(this@ToolboxService)
+                val privilegeNote = when (status) {
+                    PrivilegeStatus.ROOT_ACTIVE -> "Root ready"
+                    PrivilegeStatus.SHIZUKU_CONNECTED -> "Shizuku ready"
+                    else -> "No Root/Shizuku"
+                }
+                LogManager.addLog("> Legacy thermal toggle disabled ($privilegeNote). Real OEM freeze coming in Phase 2A.")
+                Toast.makeText(
+                    this@ToolboxService,
+                    "Legacy placebo disabled ($privilegeNote). Real OEM control in Phase 2A.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
         panel.addView(fpsBtn)
 
@@ -222,19 +273,32 @@ class ToolboxService : Service() {
         panel.addView(closeBtn)
 
         rootView.addView(panel)
-        menuRootView = rootView
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
 
         val paramsMenu = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         )
-        windowManager.addView(menuRootView, paramsMenu)
+
+        try {
+            windowManager.addView(rootView, paramsMenu)
+            menuRootView = rootView
+        } catch (_: Throwable) {
+            menuRootView = null
+        }
     }
 
     private fun openAimSettingsMenu() {
+        if (menuRootView != null || !Settings.canDrawOverlays(this)) return
+
         val rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#80000000"))
             isClickable = true
@@ -243,40 +307,53 @@ class ToolboxService : Service() {
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = getRoundedBackground(bgColor, 20f)
-            setPadding(20, 20, 20, 20)
+            background = getRoundedBackground(bgColor, dpToPx(12f).toFloat())
+            val pad = dpToPx(14f)
+            setPadding(pad, pad, pad, pad)
             isClickable = true
         }
 
-        val panelWidth = (resources.displayMetrics.widthPixels * 0.65).toInt()
-        val panelParams = FrameLayout.LayoutParams(panelWidth, FrameLayout.LayoutParams.WRAP_CONTENT)
-        panelParams.gravity = Gravity.CENTER
+        val panelParams = FrameLayout.LayoutParams(
+            getPanelWidthPx(280f),
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
         panel.layoutParams = panelParams
 
         val sharedPref = getSharedPreferences("CrosshairPrefs", Context.MODE_PRIVATE)
-        var currentSize = sharedPref.getFloat("crosshair_size", 1.0f)
-        var currentOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f)
+        var currentSize = sharedPref.getFloat("crosshair_size", 1.0f).coerceIn(0.5f, 2.0f)
+        var currentOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f).coerceIn(0.2f, 1.0f)
 
         val headerTitle = TextView(this).apply {
             text = "AIM CUSTOMIZER"
             setTextColor(neonCyan)
             textSize = 12f
             setTypeface(Typeface.DEFAULT_BOLD)
-            setPadding(0, 0, 0, 10)
+            setPadding(0, 0, 0, dpToPx(6f))
         }
         panel.addView(headerTitle)
 
         val isAimRunning = isCrosshairRunning()
-        val globalBtn = createMenuButton(if (isAimRunning) "🟢 GLOBAL AIM: ON" else "🔴 GLOBAL AIM: OFF", neonGreen)
+        val globalBtn = createMenuButton(
+            if (isAimRunning) "🟢 GLOBAL AIM: ON" else "🔴 GLOBAL AIM: OFF",
+            neonGreen
+        )
         globalBtn.setOnClickListener {
             if (isCrosshairRunning()) {
-                val stopIntent = Intent(this, CrosshairService::class.java).apply { action = "STOP" }
-                startService(stopIntent)
+                stopService(Intent(this, CrosshairService::class.java))
                 globalBtn.text = "🔴 GLOBAL AIM: OFF"
             } else {
-                val startIntent = Intent(this, CrosshairService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(startIntent) else startService(startIntent)
-                globalBtn.text = "🟢 GLOBAL AIM: ON"
+                try {
+                    val startIntent = Intent(this, CrosshairService::class.java)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(startIntent)
+                    } else {
+                        startService(startIntent)
+                    }
+                    globalBtn.text = "🟢 GLOBAL AIM: ON"
+                } catch (_: Throwable) {
+                }
             }
         }
         panel.addView(globalBtn)
@@ -284,23 +361,26 @@ class ToolboxService : Service() {
         val sizeLabel = TextView(this).apply {
             text = "Size: ${(currentSize * 100).toInt()}%"
             setTextColor(Color.WHITE)
-            textSize = 10f
-            setPadding(0, 10, 0, 0)
+            textSize = 11f
+            setPadding(0, dpToPx(8f), 0, 0)
         }
         panel.addView(sizeLabel)
 
         val sizeSeekBar = SeekBar(this).apply {
             max = 150
-            progress = ((currentSize - 0.5f) * 100).toInt()
+            progress = ((currentSize - 0.5f) * 100).toInt().coerceIn(0, 150)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     currentSize = (progress / 100f) + 0.5f
                     sizeLabel.text = "Size: ${(currentSize * 100).toInt()}%"
-                    // লাইভ আপডেটের জন্য শুধু প্রেফারেন্স আপডেট
+                    sendLivePreview(currentSize, currentOpacity)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     sharedPref.edit().putFloat("crosshair_size", currentSize).apply()
                 }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
         panel.addView(sizeSeekBar)
@@ -308,41 +388,75 @@ class ToolboxService : Service() {
         val opLabel = TextView(this).apply {
             text = "Opacity: ${(currentOpacity * 100).toInt()}%"
             setTextColor(Color.WHITE)
-            textSize = 10f
-            setPadding(0, 10, 0, 0)
+            textSize = 11f
+            setPadding(0, dpToPx(8f), 0, 0)
         }
         panel.addView(opLabel)
 
         val opSeekBar = SeekBar(this).apply {
             max = 80
-            progress = ((currentOpacity - 0.2f) * 100).toInt()
+            progress = ((currentOpacity - 0.2f) * 100).toInt().coerceIn(0, 80)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     currentOpacity = (progress / 100f) + 0.2f
                     opLabel.text = "Opacity: ${(currentOpacity * 100).toInt()}%"
+                    sendLivePreview(currentSize, currentOpacity)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     sharedPref.edit().putFloat("crosshair_opacity", currentOpacity).apply()
                 }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
         panel.addView(opSeekBar)
 
         val closeBtn = createMenuButton("✅  APPLY & CLOSE", neonGreen)
-        closeBtn.setOnClickListener { closeMenu() }
+        closeBtn.setOnClickListener {
+            sharedPref.edit()
+                .putFloat("crosshair_size", currentSize)
+                .putFloat("crosshair_opacity", currentOpacity)
+                .apply()
+            closeMenu()
+        }
         panel.addView(closeBtn)
 
         rootView.addView(panel)
-        menuRootView = rootView
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
 
         val paramsMenu = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         )
-        windowManager.addView(menuRootView, paramsMenu)
+
+        try {
+            windowManager.addView(rootView, paramsMenu)
+            menuRootView = rootView
+        } catch (_: Throwable) {
+            menuRootView = null
+        }
+    }
+
+    private fun sendLivePreview(size: Float, opacity: Float) {
+        if (!isCrosshairRunning()) return
+        try {
+            val intent = Intent(this, CrosshairService::class.java).apply {
+                action = CrosshairService.ACTION_LIVE_PREVIEW
+                putExtra(CrosshairService.EXTRA_SIZE, size)
+                putExtra(CrosshairService.EXTRA_OPACITY, opacity)
+            }
+            startService(intent)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun createMenuButton(text: String, textColor: Int): TextView {
@@ -352,72 +466,115 @@ class ToolboxService : Service() {
             textSize = 11f
             setTypeface(Typeface.DEFAULT_BOLD)
             gravity = Gravity.CENTER
-            setPadding(15, 12, 15, 12)
-            background = getRoundedBackground(cardColor, 10f)
+            setPadding(dpToPx(10f), dpToPx(8f), dpToPx(10f), dpToPx(8f))
+            background = getRoundedBackground(cardColor, dpToPx(6f).toFloat())
         }
-        
+
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        params.setMargins(0, 8, 0, 0)
+        ).apply {
+            setMargins(0, dpToPx(6f), 0, 0)
+        }
         btn.layoutParams = params
-        
+
         return btn
     }
 
-    private fun executeShellCommand(cmd: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
-        Thread {
-            try {
-                var process: Process? = null
-                if (isRooted == true) {
-                    process = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-                } else {
-                    if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                        val method = Shizuku::class.java.getDeclaredMethod(
-                            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java
-                        )
-                        method.isAccessible = true
-                        process = method.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-                    } else {
-                        Handler(Looper.getMainLooper()).post { onError("Shizuku Permission Denied") }
-                        return@Thread
-                    }
-                }
-                if (process != null) {
-                    val exitCode = process.waitFor()
-                    Handler(Looper.getMainLooper()).post {
-                        if (exitCode == 0) onSuccess() else onError("Exit code: $exitCode")
-                    }
-                }
-            } catch (e: Exception) {
-                Handler(Looper.getMainLooper()).post { onError(e.message ?: "Unknown error") }
-            }
-        }.start()
-    }
-
     private fun closeMenu() {
-        menuRootView?.let {
+        menuRootView?.let { root ->
             try {
-                if (it.isAttachedToWindow) {
-                    windowManager.removeView(it)
+                if (root.isAttachedToWindow) {
+                    windowManager.removeView(root)
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (_: Throwable) {
             }
             menuRootView = null
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        floatingIcon?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
-        closeMenu()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            stopForeground(true)
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Gaming Toolbox",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
         }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Gaming Toolbox Active")
+            .setSmallIcon(android.R.drawable.ic_menu_manage)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startForegroundSafely(): Boolean {
+        return try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun stopToolboxCleanly() {
+        floatingIcon?.let { icon ->
+            try {
+                if (icon.isAttachedToWindow) {
+                    windowManager.removeView(icon)
+                }
+            } catch (_: Throwable) {
+            }
+            floatingIcon = null
+        }
+        closeMenu()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Throwable) {
+        }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        floatingIcon?.let { icon ->
+            try {
+                if (icon.isAttachedToWindow) {
+                    windowManager.removeView(icon)
+                }
+            } catch (_: Throwable) {
+            }
+            floatingIcon = null
+        }
+        closeMenu()
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
