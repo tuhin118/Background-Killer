@@ -11,8 +11,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
@@ -25,10 +29,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -38,12 +41,7 @@ import rikka.shizuku.Shizuku
 fun FpsBoostScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    val bgColor = Color(0xFF0A0A0A)
-    val neonCyan = Color(0xFF00FFFF)
-    val neonGreen = Color(0xFF39FF14)
-    val neonRed = Color(0xFFFF3131)
-    val textColor = Color(0xFFAAAAAA)
+    val palette = LocalAppPalette.current
 
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
 
@@ -59,7 +57,14 @@ fun FpsBoostScreen(onBack: () -> Unit) {
         refreshPrivilege()
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(bgColor).padding(16.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.background)
+            .systemBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -67,15 +72,16 @@ fun FpsBoostScreen(onBack: () -> Unit) {
         ) {
             Text(
                 text = "< BACK",
-                color = neonCyan,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentCyan,
+                fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.clickable { onBack() }
             )
             Text(
                 text = "FPS BOOST",
-                color = neonGreen,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentGreen,
+                fontFamily = palette.fontFamily,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -90,37 +96,37 @@ fun FpsBoostScreen(onBack: () -> Unit) {
             PrivilegeStatus.UNAVAILABLE -> "NO ROOT OR SHIZUKU DETECTED"
         }
         val statusColor = when (privilegeStatus) {
-            PrivilegeStatus.ROOT_ACTIVE, PrivilegeStatus.SHIZUKU_CONNECTED -> neonGreen
-            PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> neonCyan
-            PrivilegeStatus.UNAVAILABLE -> neonRed
+            PrivilegeStatus.ROOT_ACTIVE, PrivilegeStatus.SHIZUKU_CONNECTED -> palette.accentGreen
+            PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> palette.accentCyan
+            PrivilegeStatus.UNAVAILABLE -> palette.accentRed
         }
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF151515), RoundedCornerShape(8.dp))
-                .border(1.dp, statusColor.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+                .border(1.dp, statusColor.copy(alpha = 0.5f), RoundedCornerShape(palette.cardCorner))
                 .padding(16.dp)
         ) {
             Text(
                 text = statusLabel,
                 color = statusColor,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = palette.fontFamily,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = "Legacy 'thermal_throttling_enabled' placebo command has been disabled in Phase 1 to prevent false status reporting.",
-                color = neonRed,
-                fontFamily = FontFamily.Monospace,
+                color = palette.accentRed,
+                fontFamily = palette.fontFamily,
                 fontSize = 11.sp
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Verified OEM Software Freeze (Global Mode) and Per-Game Mode (cmd game) will arrive in Phase 2A.",
-                color = textColor,
-                fontFamily = FontFamily.Monospace,
+                text = "Verified OEM Software Freeze (Global Mode) and Per-Game Mode (cmd game) will arrive in upcoming Phase 2A steps.",
+                color = palette.textSecondary,
+                fontFamily = palette.fontFamily,
                 fontSize = 11.sp
             )
             Spacer(modifier = Modifier.height(12.dp))
@@ -140,9 +146,9 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                         }
                     }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = neonCyan),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan),
+                shape = RoundedCornerShape(palette.cardCorner),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
             ) {
                 Text(
                     text = if (privilegeStatus == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
@@ -150,15 +156,17 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                     } else {
                         "RE-CHECK ROOT / SHIZUKU"
                     },
-                    color = Color.Black,
-                    fontFamily = FontFamily.Monospace,
+                    color = palette.onAccentCyan,
+                    fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(16.dp))
         LiveTerminalBox()
         Spacer(modifier = Modifier.height(12.dp))
     }
