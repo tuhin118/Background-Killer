@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,6 +43,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +79,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var actionErrorMsg by remember { mutableStateOf<String?>(null) }
 
+    val listState = rememberLazyListState()
     val opState by AppOperationService.uiState.collectAsState()
     val isThisScreenOp = opState.jobType == OperationType.DISABLE ||
         opState.jobType == OperationType.RESTORE_DISABLE
@@ -115,16 +118,29 @@ fun AppDisableScreen(onBack: () -> Unit) {
         }
     }
 
-    val filteredApps = remember(allApps, searchQuery) {
+    // Partition filtered list cleanly into SELECTED TO DISABLE (top) and OTHER APPS (bottom)
+    val partitionedApps = remember(allApps, blacklist, searchQuery) {
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
+        val filtered = if (q.isEmpty()) {
             allApps
         } else {
             allApps.filter { item ->
                 item.label.lowercase().contains(q) || item.packageName.lowercase().contains(q)
             }
         }
+        val selected = ArrayList<DisableAppItem>()
+        val others = ArrayList<DisableAppItem>()
+        for (item in filtered) {
+            if (blacklist.contains(item.packageName)) {
+                selected.add(item)
+            } else {
+                others.add(item)
+            }
+        }
+        Pair(selected, others)
     }
+    val selectedApps = partitionedApps.first
+    val otherApps = partitionedApps.second
 
     fun startDisableOperation(action: String) {
         actionErrorMsg = null
@@ -333,24 +349,58 @@ fun AppDisableScreen(onBack: () -> Unit) {
             )
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(items = filteredApps, key = { it.packageName }) { item ->
-                    val isChecked = blacklist.contains(item.packageName)
-                    DisableAppRow(
-                        item = item,
-                        isChecked = isChecked,
-                        onToggle = { checked ->
-                            val newList = if (checked) {
-                                HashSet(blacklist).apply { add(item.packageName) }
-                            } else {
-                                HashSet(blacklist).apply { remove(item.packageName) }
+                if (selectedApps.isNotEmpty()) {
+                    item(key = "header_selected_disable") {
+                        DisableSectionHeader(
+                            title = "SELECTED TO DISABLE (${selectedApps.size})",
+                            color = palette.accentRed
+                        )
+                    }
+                    items(items = selectedApps, key = { it.packageName }) { item ->
+                        DisableAppRow(
+                            item = item,
+                            isChecked = true,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { checked ->
+                                val newList = if (checked) {
+                                    HashSet(blacklist).apply { add(item.packageName) }
+                                } else {
+                                    HashSet(blacklist).apply { remove(item.packageName) }
+                                }
+                                blacklist = newList
+                                sharedPref.edit().putStringSet("disable_blacklist", newList).apply()
                             }
-                            blacklist = newList
-                            sharedPref.edit().putStringSet("disable_blacklist", newList).apply()
-                        }
-                    )
+                        )
+                    }
+                }
+
+                if (otherApps.isNotEmpty()) {
+                    item(key = "header_other_disable") {
+                        DisableSectionHeader(
+                            title = "OTHER APPS (${otherApps.size})",
+                            color = palette.textSecondary
+                        )
+                    }
+                    items(items = otherApps, key = { it.packageName }) { item ->
+                        DisableAppRow(
+                            item = item,
+                            isChecked = false,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { checked ->
+                                val newList = if (checked) {
+                                    HashSet(blacklist).apply { add(item.packageName) }
+                                } else {
+                                    HashSet(blacklist).apply { remove(item.packageName) }
+                                }
+                                blacklist = newList
+                                sharedPref.edit().putStringSet("disable_blacklist", newList).apply()
+                            }
+                        )
+                    }
                 }
             }
 
@@ -415,16 +465,30 @@ fun AppDisableScreen(onBack: () -> Unit) {
 }
 
 @Composable
+private fun DisableSectionHeader(title: String, color: Color) {
+    val palette = LocalAppPalette.current
+    Text(
+        text = title,
+        color = color,
+        fontFamily = palette.fontFamily,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
 private fun DisableAppRow(
     item: DisableAppItem,
     isChecked: Boolean,
+    modifier: Modifier = Modifier,
     onToggle: (Boolean) -> Unit
 ) {
     val palette = LocalAppPalette.current
     val icon = rememberCachedAppIcon(item.packageName)
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(palette.surface, RoundedCornerShape(palette.cardCorner))
             .border(
