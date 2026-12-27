@@ -2,7 +2,6 @@ package com.example.backgroundkiller
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -24,6 +23,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,17 +43,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+
+private data class FreezeAppItem(
+    val packageName: String,
+    val label: String
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,9 +68,9 @@ fun AppFreezeScreen(onBack: () -> Unit) {
 
     val sharedPref = remember { context.getSharedPreferences("FreezePrefs", Context.MODE_PRIVATE) }
 
-    var appList by remember { mutableStateOf<List<ApplicationInfo>>(emptyList()) }
+    var allApps by remember { mutableStateOf<List<FreezeAppItem>>(emptyList()) }
     var whitelist by remember {
-        mutableStateOf(
+        mutableStateOf<Set<String>>(
             HashSet(sharedPref.getStringSet("freeze_whitelist", emptySet()) ?: emptySet())
         )
     }
@@ -74,18 +78,28 @@ fun AppFreezeScreen(onBack: () -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var actionErrorMsg by remember { mutableStateOf<String?>(null) }
 
+    val listState = rememberLazyListState()
     val opState by AppOperationService.uiState.collectAsState()
     val isThisScreenOp = opState.jobType == OperationType.FREEZE ||
         opState.jobType == OperationType.RESTORE_FREEZE
 
     suspend fun refreshData() {
         val loaded = withContext(Dispatchers.IO) {
+            AppIconCache.init(context)
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
-            val eligible = AppOperationService.getEligibleFreezeApps(context)
+            val pm = context.packageManager
+            val eligible = AppOperationService.getEligibleFreezeApps(context).map { app ->
+                val label = try {
+                    pm.getApplicationLabel(app).toString()
+                } catch (_: Throwable) {
+                    app.packageName
+                }
+                FreezeAppItem(packageName = app.packageName, label = label)
+            }.sortedBy { it.label.lowercase() }
             val frozenMap = OperationJournal.getManagedFrozenMap(context)
             Pair(eligible, frozenMap.size)
         }
-        appList = loaded.first
+        allApps = loaded.first
         managedFrozenCount = loaded.second
     }
 
@@ -99,22 +113,29 @@ fun AppFreezeScreen(onBack: () -> Unit) {
         }
     }
 
-    val filteredApps = remember(appList, searchQuery) {
-        val pm = context.packageManager
+    // Partition filtered list cleanly into KEEP RUNNING (top) and OTHER APPS (bottom)
+    val partitionedApps = remember(allApps, whitelist, searchQuery) {
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            appList
+        val filtered = if (q.isEmpty()) {
+            allApps
         } else {
-            appList.filter { app ->
-                val name = try {
-                    pm.getApplicationLabel(app).toString().lowercase()
-                } catch (_: Throwable) {
-                    app.packageName.lowercase()
-                }
-                name.contains(q) || app.packageName.lowercase().contains(q)
+            allApps.filter { item ->
+                item.label.lowercase().contains(q) || item.packageName.lowercase().contains(q)
             }
         }
+        val keepRunning = ArrayList<FreezeAppItem>()
+        val others = ArrayList<FreezeAppItem>()
+        for (item in filtered) {
+            if (whitelist.contains(item.packageName)) {
+                keepRunning.add(item)
+            } else {
+                others.add(item)
+            }
+        }
+        Pair(keepRunning, others)
     }
+    val keepRunningApps = partitionedApps.first
+    val otherApps = partitionedApps.second
 
     fun startFreezeOperation(action: String) {
         actionErrorMsg = null
@@ -154,17 +175,6 @@ fun AppFreezeScreen(onBack: () -> Unit) {
 
     if (isThisScreenOp && (opState.isRunning || opState.isDone)) {
         val isRestore = opState.jobType == OperationType.RESTORE_FREEZE
-        val currentIconBitmap = remember(opState.currentPackage) {
-            if (opState.currentPackage.isBlank()) {
-                null
-            } else {
-                try {
-                    context.packageManager.getApplicationIcon(opState.currentPackage).toBitmap()
-                } catch (_: Throwable) {
-                    null
-                }
-            }
-        }
 
         Column(
             modifier = Modifier
@@ -186,9 +196,10 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(bottom = 20.dp)
                         )
-                        currentIconBitmap?.let { bitmap ->
+                        if (opState.currentPackage.isNotBlank()) {
+                            val cachedIcon = rememberCachedAppIcon(opState.currentPackage)
                             Image(
-                                bitmap = bitmap.asImageBitmap(),
+                                bitmap = cachedIcon,
                                 contentDescription = null,
                                 modifier = Modifier.size(96.dp)
                             )
@@ -254,7 +265,10 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                     }
                 }
             }
-            LiveTerminalBox(modifier = Modifier.padding(16.dp))
+            SharedCommandTerminal(
+                modifier = Modifier.padding(16.dp),
+                defaultExpanded = true
+            )
         }
     } else {
         Column(
@@ -330,80 +344,56 @@ fun AppFreezeScreen(onBack: () -> Unit) {
             )
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(items = filteredApps, key = { it.packageName }) { app ->
-                    val isChecked = whitelist.contains(app.packageName)
-                    val appName = remember(app.packageName) {
-                        try {
-                            context.packageManager.getApplicationLabel(app).toString()
-                        } catch (_: Throwable) {
-                            app.packageName
-                        }
+                if (keepRunningApps.isNotEmpty()) {
+                    item(key = "header_keep_running") {
+                        FreezeSectionHeader(
+                            title = "KEEP RUNNING (${keepRunningApps.size})",
+                            color = palette.accentCyan
+                        )
                     }
-                    val icon = remember(app.packageName) {
-                        try {
-                            context.packageManager.getApplicationIcon(app).toBitmap(96, 96).asImageBitmap()
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
-                            .border(
-                                1.dp,
-                                if (isChecked) palette.accentCyan else palette.borderSubtle,
-                                RoundedCornerShape(palette.cardCorner)
-                            )
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            if (icon != null) {
-                                Image(
-                                    bitmap = icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            } else {
-                                Box(modifier = Modifier.size(32.dp))
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = appName,
-                                color = palette.textPrimary,
-                                fontFamily = palette.fontFamily,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = isChecked,
-                            onCheckedChange = { checked ->
+                    items(items = keepRunningApps, key = { it.packageName }) { item ->
+                        FreezeAppRow(
+                            item = item,
+                            isChecked = true,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { checked ->
                                 val newList = if (checked) {
-                                    HashSet(whitelist).apply { add(app.packageName) }
+                                    HashSet(whitelist).apply { add(item.packageName) }
                                 } else {
-                                    HashSet(whitelist).apply { remove(app.packageName) }
+                                    HashSet(whitelist).apply { remove(item.packageName) }
                                 }
                                 whitelist = newList
                                 sharedPref.edit().putStringSet("freeze_whitelist", newList).apply()
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = palette.onAccentCyan,
-                                checkedTrackColor = palette.accentCyan,
-                                uncheckedThumbColor = palette.textSecondary,
-                                uncheckedTrackColor = palette.surfaceAlt
-                            )
+                            }
+                        )
+                    }
+                }
+
+                if (otherApps.isNotEmpty()) {
+                    item(key = "header_other_apps") {
+                        FreezeSectionHeader(
+                            title = "OTHER APPS (${otherApps.size})",
+                            color = palette.textSecondary
+                        )
+                    }
+                    items(items = otherApps, key = { it.packageName }) { item ->
+                        FreezeAppRow(
+                            item = item,
+                            isChecked = false,
+                            modifier = Modifier.animateItem(),
+                            onToggle = { checked ->
+                                val newList = if (checked) {
+                                    HashSet(whitelist).apply { add(item.packageName) }
+                                } else {
+                                    HashSet(whitelist).apply { remove(item.packageName) }
+                                }
+                                whitelist = newList
+                                sharedPref.edit().putStringSet("freeze_whitelist", newList).apply()
+                            }
                         )
                     }
                 }
@@ -455,6 +445,80 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                     )
                 }
             }
+
+            SharedCommandTerminal(
+                modifier = Modifier.padding(bottom = 8.dp),
+                defaultExpanded = false
+            )
         }
+    }
+}
+
+@Composable
+private fun FreezeSectionHeader(title: String, color: Color) {
+    val palette = LocalAppPalette.current
+    Text(
+        text = title,
+        color = color,
+        fontFamily = palette.fontFamily,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
+private fun FreezeAppRow(
+    item: FreezeAppItem,
+    isChecked: Boolean,
+    modifier: Modifier = Modifier,
+    onToggle: (Boolean) -> Unit
+) {
+    val palette = LocalAppPalette.current
+    val icon = rememberCachedAppIcon(item.packageName)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+            .border(
+                1.dp,
+                if (isChecked) palette.accentCyan else palette.borderSubtle,
+                RoundedCornerShape(palette.cardCorner)
+            )
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = item.label,
+                color = palette.textPrimary,
+                fontFamily = palette.fontFamily,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = isChecked,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = palette.onAccentCyan,
+                checkedTrackColor = palette.accentCyan,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.surfaceAlt
+            )
+        )
     }
 }
