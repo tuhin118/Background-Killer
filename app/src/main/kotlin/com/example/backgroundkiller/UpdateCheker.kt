@@ -24,6 +24,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class UpdateMetadata(
     val packageName: String,
@@ -133,6 +134,8 @@ object UpdateChecker {
     private val isCheckRunning = AtomicBoolean(false)
     private val isDownloadRunning = AtomicBoolean(false)
     private val cancelDownloadRequested = AtomicBoolean(false)
+    private val activeDownloadConnection = AtomicReference<HttpURLConnection?>(null)
+    private val activeForegroundCheckConnection = AtomicReference<HttpURLConnection?>(null)
 
     @Volatile
     private var initialized = false
@@ -174,13 +177,26 @@ object UpdateChecker {
         }
     }
 
-    fun checkBlockingForBackgroundJob(context: Context): UpdateMetadata? {
+    fun checkBlockingForBackgroundJob(
+        context: Context,
+        isCancelled: (() -> Boolean)? = null,
+        activeConnectionRef: AtomicReference<HttpURLConnection?>? = null
+    ): UpdateMetadata? {
         val appCtx = context.applicationContext
         init(appCtx)
+        if (isCancelled?.invoke() == true) return null
         if (!isNetworkAvailable(appCtx)) return null
         if (!isCheckRunning.compareAndSet(false, true)) return null
         return try {
-            val outcome = fetchAndValidateMetadata(appCtx)
+            if (isCancelled?.invoke() == true) return null
+            val outcome = fetchAndValidateMetadata(
+                context = appCtx,
+                isCancelled = isCancelled,
+                activeConnectionRef = activeConnectionRef
+            )
+            if (isCancelled?.invoke() == true) {
+                return null
+            }
             if (outcome.metadata != null) {
                 saveLastCheckedMs(appCtx, System.currentTimeMillis())
                 val currentVer = getCurrentVersion(appCtx)
@@ -196,6 +212,7 @@ object UpdateChecker {
                 null
             }
         } finally {
+            disconnectQuietlyAsync(activeConnectionRef?.getAndSet(null))
             isCheckRunning.set(false)
         }
     }
@@ -219,7 +236,11 @@ object UpdateChecker {
 
         val worker = Thread {
             try {
-                val outcome = fetchAndValidateMetadata(appCtx)
+                val outcome = fetchAndValidateMetadata(
+                    context = appCtx,
+                    isCancelled = null,
+                    activeConnectionRef = activeForegroundCheckConnection
+                )
                 val now = System.currentTimeMillis()
                 val currentVer = getCurrentVersion(appCtx)
                 val currentCode = getCurrentVersionCode(appCtx)
@@ -270,6 +291,7 @@ object UpdateChecker {
                     _uiState.value = UpdateUiState.Error(msg)
                 }
             } finally {
+                disconnectQuietlyAsync(activeForegroundCheckConnection.getAndSet(null))
                 isCheckRunning.set(false)
             }
         }
@@ -344,9 +366,14 @@ object UpdateChecker {
                 val openResult = openRedirectValidatedConnection(
                     initialUrl = metadata.apkUrl,
                     readTimeoutMs = DOWNLOAD_READ_TIMEOUT_MS,
-                    acceptHeader = "application/vnd.android.package-archive, application/octet-stream"
+                    acceptHeader = "application/vnd.android.package-archive, application/octet-stream",
+                    isCancelled = { cancelDownloadRequested.get() },
+                    activeConnectionRef = activeDownloadConnection
                 )
                 connection = openResult.connection
+                if (cancelDownloadRequested.get()) {
+                    throw IOException("Download cancelled")
+                }
                 if (connection == null) {
                     _uiState.value = UpdateUiState.Error(
                         message = openResult.errorMessage ?: "Failed to connect to download server.",
@@ -413,6 +440,10 @@ object UpdateChecker {
                     }
                 }
 
+                if (cancelDownloadRequested.get()) {
+                    throw IOException("Download cancelled")
+                }
+
                 if (totalRead != metadata.apkSizeBytes) {
                     deleteFileQuietly(tmpFile)
                     _uiState.value = UpdateUiState.Error(
@@ -425,6 +456,9 @@ object UpdateChecker {
 
                 _uiState.value = UpdateUiState.Verifying(metadata, "Verifying SHA-256 checksum...")
                 val actualSha256 = computeFileSha256(tmpFile)
+                if (cancelDownloadRequested.get()) {
+                    throw IOException("Download cancelled")
+                }
                 if (!actualSha256.equals(metadata.sha256, ignoreCase = true)) {
                     deleteFileQuietly(tmpFile)
                     LogManager.logCommand("UPDATE_VERIFY", false, CommandType.APP_API, "SHA-256 mismatch")
@@ -438,6 +472,9 @@ object UpdateChecker {
 
                 _uiState.value = UpdateUiState.Verifying(metadata, "Verifying APK package and signature...")
                 val securityError = verifyDownloadedApkSecurity(appCtx, tmpFile, metadata)
+                if (cancelDownloadRequested.get()) {
+                    throw IOException("Download cancelled")
+                }
                 if (securityError != null) {
                     deleteFileQuietly(tmpFile)
                     LogManager.logCommand("UPDATE_VERIFY", false, CommandType.APP_API, securityError)
@@ -457,6 +494,11 @@ object UpdateChecker {
                         metadata = metadata
                     )
                     return@Thread
+                }
+
+                if (cancelDownloadRequested.get()) {
+                    deleteFileQuietly(verifiedFile)
+                    throw IOException("Download cancelled")
                 }
 
                 LogManager.logCommand(
@@ -482,6 +524,9 @@ object UpdateChecker {
             } catch (t: Throwable) {
                 deleteFileQuietly(tmpFile)
                 val wasCancelled = cancelDownloadRequested.get()
+                if (wasCancelled) {
+                    deleteFileQuietly(verifiedFile)
+                }
                 val msg = if (wasCancelled) {
                     "Download cancelled."
                 } else {
@@ -494,6 +539,7 @@ object UpdateChecker {
                     metadata = metadata
                 )
             } finally {
+                disconnectQuietlyAsync(activeDownloadConnection.getAndSet(null))
                 try {
                     connection?.disconnect()
                 } catch (_: Throwable) {
@@ -507,6 +553,7 @@ object UpdateChecker {
 
     fun cancelDownload() {
         cancelDownloadRequested.set(true)
+        disconnectQuietlyAsync(activeDownloadConnection.getAndSet(null))
     }
 
     fun dismissUpdateUi(context: Context) {
@@ -554,7 +601,6 @@ object UpdateChecker {
             return
         }
 
-        // Re-verify package & signature immediately before opening installer
         val recheckErr = verifyDownloadedApkSecurity(appCtx, apkFile, metadata)
         if (recheckErr != null) {
             deleteFileQuietly(apkFile)
@@ -713,15 +759,24 @@ object UpdateChecker {
         val errorMessage: String? = null
     )
 
-    private fun fetchAndValidateMetadata(context: Context): MetadataFetchOutcome {
+    private fun fetchAndValidateMetadata(
+        context: Context,
+        isCancelled: (() -> Boolean)?,
+        activeConnectionRef: AtomicReference<HttpURLConnection?>?
+    ): MetadataFetchOutcome {
         var connection: HttpURLConnection? = null
         return try {
             val openResult = openRedirectValidatedConnection(
                 initialUrl = METADATA_URL,
                 readTimeoutMs = METADATA_READ_TIMEOUT_MS,
-                acceptHeader = "application/json"
+                acceptHeader = "application/json",
+                isCancelled = isCancelled,
+                activeConnectionRef = activeConnectionRef
             )
             connection = openResult.connection
+            if (isCancelled?.invoke() == true) {
+                return MetadataFetchOutcome(errorMessage = "Cancelled")
+            }
             if (connection == null) {
                 return MetadataFetchOutcome(errorMessage = openResult.errorMessage ?: "Connection failed.")
             }
@@ -730,6 +785,9 @@ object UpdateChecker {
                 val sb = StringBuilder()
                 val buf = CharArray(2048)
                 while (true) {
+                    if (isCancelled?.invoke() == true) {
+                        return MetadataFetchOutcome(errorMessage = "Cancelled")
+                    }
                     val count = reader.read(buf)
                     if (count == -1) break
                     if (sb.length + count > MAX_METADATA_BYTES) {
@@ -805,6 +863,7 @@ object UpdateChecker {
         } catch (t: Throwable) {
             MetadataFetchOutcome(errorMessage = "Metadata error: ${t.message ?: "Invalid response"}")
         } finally {
+            activeConnectionRef?.compareAndSet(connection, null)
             try {
                 connection?.disconnect()
             } catch (_: Throwable) {
@@ -820,12 +879,17 @@ object UpdateChecker {
     private fun openRedirectValidatedConnection(
         initialUrl: String,
         readTimeoutMs: Int,
-        acceptHeader: String
+        acceptHeader: String,
+        isCancelled: (() -> Boolean)?,
+        activeConnectionRef: AtomicReference<HttpURLConnection?>?
     ): ConnectionOpenResult {
         var currentUrl = initialUrl
         val visited = HashSet<String>()
 
         for (hop in 0..MAX_REDIRECTS) {
+            if (isCancelled?.invoke() == true) {
+                return ConnectionOpenResult(errorMessage = "Cancelled")
+            }
             if (!isAllowedGitHubHttpsUrl(currentUrl)) {
                 return ConnectionOpenResult(errorMessage = "Blocked untrusted or non-HTTPS URL: $currentUrl")
             }
@@ -845,8 +909,15 @@ object UpdateChecker {
                     setRequestProperty("Accept", acceptHeader)
                     setRequestProperty("User-Agent", "BackgroundKiller-Android")
                 }
+                activeConnectionRef?.set(conn)
 
                 val code = conn.responseCode
+                if (isCancelled?.invoke() == true) {
+                    activeConnectionRef?.compareAndSet(conn, null)
+                    conn.disconnect()
+                    return ConnectionOpenResult(errorMessage = "Cancelled")
+                }
+
                 if (code == HttpURLConnection.HTTP_OK) {
                     return ConnectionOpenResult(connection = conn)
                 }
@@ -858,10 +929,12 @@ object UpdateChecker {
                     code == 308
                 ) {
                     val location = conn.getHeaderField("Location")
+                    activeConnectionRef?.compareAndSet(conn, null)
                     conn.disconnect()
                     if (location.isNullOrBlank()) {
                         return ConnectionOpenResult(errorMessage = "Redirect missing Location header.")
                     }
+                    // URL(parsed, location) preserves signed query parameters intact
                     val resolved = URL(parsed, location).toString()
                     if (!isAllowedGitHubHttpsUrl(resolved)) {
                         return ConnectionOpenResult(errorMessage = "Blocked redirect outside allowlisted GitHub domains.")
@@ -870,9 +943,11 @@ object UpdateChecker {
                     continue
                 }
 
+                activeConnectionRef?.compareAndSet(conn, null)
                 conn.disconnect()
                 return ConnectionOpenResult(errorMessage = "Server returned HTTP $code.")
             } catch (t: Throwable) {
+                activeConnectionRef?.compareAndSet(conn, null)
                 try {
                     conn?.disconnect()
                 } catch (_: Throwable) {
@@ -888,6 +963,7 @@ object UpdateChecker {
         return try {
             val url = URL(rawUrl)
             if (!url.protocol.equals("https", ignoreCase = true)) return false
+            if (!url.userInfo.isNullOrEmpty()) return false
             val host = url.host.lowercase(Locale.US)
             allowedGitHubHosts.contains(host)
         } catch (_: Throwable) {
@@ -968,9 +1044,12 @@ object UpdateChecker {
         val archiveSigning = archiveInfo.signingInfo
         val installedSigning = installedInfo.signingInfo
 
-        // API 28-29 archive query fallback ONLY when SigningInfo is null on P/Q; API 30+ strictly requires SigningInfo
+        // API 28-29 archive query fallback ONLY when archive SigningInfo is null on P/Q and app was not rotated
         if (archiveSigning == null) {
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                if (installedSigning != null && installedSigning.hasPastSigningCertificates()) {
+                    return "Cannot verify rotated signing lineage on this Android 9/10 archive query."
+                }
                 return verifyLegacyApi24To27(context, pm, apkFile, metadata, currentVersionCode)
             }
             return "Downloaded APK signing certificate is missing."
@@ -979,20 +1058,20 @@ object UpdateChecker {
             return "Installed app signing certificate is unavailable."
         }
 
-        val archiveSigners = archiveSigning.apkContentsSigners?.map { sha256BytesHex(it.toByteArray()) }?.toSet()
-            ?: emptySet()
-        val installedSigners = installedSigning.apkContentsSigners?.map { sha256BytesHex(it.toByteArray()) }?.toSet()
-            ?: emptySet()
+        val archiveActive = archiveSigning.apkContentsSigners?.map { sha256BytesHex(it.toByteArray()) }
+            ?: emptyList()
+        val installedActive = installedSigning.apkContentsSigners?.map { sha256BytesHex(it.toByteArray()) }
+            ?: emptyList()
 
-        if (archiveSigners.isEmpty() || installedSigners.isEmpty()) {
+        if (archiveActive.isEmpty() || installedActive.isEmpty()) {
             return "Signing certificate list is empty."
         }
 
-        // Multi-signer APKs do not support key rotation; require exact full set match
+        // Multi-signer APKs do not support v3 key rotation; require exact full-set match
         if (archiveSigning.hasMultipleSigners() || installedSigning.hasMultipleSigners()) {
             return if (archiveSigning.hasMultipleSigners() &&
                 installedSigning.hasMultipleSigners() &&
-                archiveSigners == installedSigners
+                archiveActive.toSet() == installedActive.toSet()
             ) {
                 null
             } else {
@@ -1000,24 +1079,40 @@ object UpdateChecker {
             }
         }
 
-        // Direct single-signer match
-        if (archiveSigners == installedSigners) {
+        if (archiveActive.size != 1 || installedActive.size != 1) {
+            return "Ambiguous single-signer certificate state. Installation blocked."
+        }
+
+        // Build chronological lineages (oldest ancestor -> current active signer)
+        val archiveChain = if (archiveSigning.hasPastSigningCertificates()) {
+            archiveSigning.signingCertificateHistory?.map { sha256BytesHex(it.toByteArray()) } ?: emptyList()
+        } else {
+            archiveActive
+        }
+        val installedChain = if (installedSigning.hasPastSigningCertificates()) {
+            installedSigning.signingCertificateHistory?.map { sha256BytesHex(it.toByteArray()) } ?: emptyList()
+        } else {
+            installedActive
+        }
+
+        if (archiveChain.isEmpty() || installedChain.isEmpty()) {
+            return "Signing certificate lineage is empty. Installation blocked."
+        }
+
+        // Verify current active signer matches the tail of each chronological lineage
+        if (archiveChain.last() != archiveActive.first() || installedChain.last() != installedActive.first()) {
+            return "Inconsistent signing lineage tail. Installation blocked."
+        }
+
+        // Strict ordered-prefix lineage check:
+        // Rejects forked lineages from retired keys and prevents unordered history membership spoofing
+        if (installedChain.size <= archiveChain.size &&
+            archiveChain.subList(0, installedChain.size) == installedChain
+        ) {
             return null
         }
 
-        // APK Signature Scheme v3 key rotation lineage check:
-        // Installed active signer must appear inside the verified signingCertificateHistory of the new APK
-        if (archiveSigning.hasPastSigningCertificates()) {
-            val archiveHistory = archiveSigning.signingCertificateHistory
-                ?.map { sha256BytesHex(it.toByteArray()) }
-                ?.toSet()
-                ?: emptySet()
-            if (archiveHistory.isNotEmpty() && installedSigners.all { archiveHistory.contains(it) }) {
-                return null
-            }
-        }
-
-        return "APK signing certificate does not match installed app. Installation blocked."
+        return "APK signing lineage does not descend from installed app certificate. Installation blocked."
     }
 
     private fun validateParsedArchiveMeta(
@@ -1079,6 +1174,19 @@ object UpdateChecker {
             sb.append(String.format(Locale.US, "%02x", b))
         }
         return sb.toString()
+    }
+
+    private fun disconnectQuietlyAsync(connection: HttpURLConnection?) {
+        if (connection == null) return
+        Thread {
+            try {
+                connection.disconnect()
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun getUpdatesDir(context: Context): File {
