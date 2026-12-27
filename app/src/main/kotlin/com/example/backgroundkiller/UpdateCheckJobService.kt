@@ -80,36 +80,36 @@ class UpdateCheckJobService : JobService() {
                     context = this@UpdateCheckJobService,
                     cancelToken = newRun.cancelToken
                 )
-                val canNotify = synchronized(jobLock) {
-                    !newRun.cancelled && !newRun.lifecycleEnded && activeRun === newRun
-                }
-                if (canNotify && metadata != null) {
-                    postUpdateAvailableNotification(metadata)
+                // Atomic check + notification post under jobLock prevents onStopJob interleaving
+                synchronized(jobLock) {
+                    if (!newRun.cancelled &&
+                        !newRun.lifecycleEnded &&
+                        activeRun === newRun &&
+                        metadata != null
+                    ) {
+                        postUpdateAvailableNotification(metadata)
+                    }
                 }
             } catch (_: Throwable) {
                 synchronized(jobLock) {
-                    if (!newRun.cancelled) {
+                    if (!newRun.cancelled && !newRun.lifecycleEnded) {
                         reschedule = true
                     }
                 }
             } finally {
                 newRun.cancelToken.cancel()
-                val shouldCallJobFinished = synchronized(jobLock) {
+                // Atomic completion transition + jobFinished avoids race with onStopJob
+                synchronized(jobLock) {
+                    if (!newRun.cancelled && !newRun.lifecycleEnded) {
+                        newRun.lifecycleEnded = true
+                        try {
+                            jobFinished(params, reschedule)
+                        } catch (_: Throwable) {
+                        }
+                    }
                     runsByParams.remove(newRun)
                     if (activeRun === newRun) {
                         activeRun = null
-                    }
-                    if (!newRun.cancelled && !newRun.lifecycleEnded) {
-                        newRun.lifecycleEnded = true
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (shouldCallJobFinished) {
-                    try {
-                        jobFinished(params, reschedule)
-                    } catch (_: Throwable) {
                     }
                 }
             }
@@ -120,24 +120,29 @@ class UpdateCheckJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
+        var shouldReschedule = false
         val matchingRun: JobRunState? = synchronized(jobLock) {
             val target = if (params != null) {
                 runsByParams.firstOrNull { it.params === params }
             } else {
                 activeRun
             }
-            if (target != null) {
+            if (target == null || target.lifecycleEnded) {
+                // Already completed or unknown stale callback: do not affect newer jobs or reschedule
+                null
+            } else {
                 target.cancelled = true
                 target.lifecycleEnded = true
                 runsByParams.remove(target)
                 if (activeRun === target) {
                     activeRun = null
                 }
+                shouldReschedule = true
+                target
             }
-            target
         }
         matchingRun?.cancelToken?.cancel()
-        return true
+        return shouldReschedule
     }
 
     private fun postUpdateAvailableNotification(metadata: UpdateMetadata) {
