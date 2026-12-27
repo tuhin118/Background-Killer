@@ -41,7 +41,8 @@ enum class AppFontScale(val title: String, val scale: Float) {
 
 data class AppSettingsState(
     val themeMode: AppThemeMode = AppThemeMode.DEVELOPER,
-    val fontScale: AppFontScale = AppFontScale.COMPACT
+    val fontScale: AppFontScale = AppFontScale.COMPACT,
+    val terminalEnabled: Boolean = false
 )
 
 data class AppPalette(
@@ -143,6 +144,7 @@ object SettingsRepository {
     private const val PREF_NAME = "AppSettingsPrefs"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_FONT_SCALE = "font_scale"
+    private const val KEY_TERMINAL_ENABLED = "terminal_enabled"
 
     @Volatile
     private var initialized = false
@@ -157,6 +159,7 @@ object SettingsRepository {
             val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             val savedTheme = prefs.getString(KEY_THEME_MODE, AppThemeMode.DEVELOPER.name)
             val savedScale = prefs.getString(KEY_FONT_SCALE, AppFontScale.COMPACT.name)
+            val terminalOn = prefs.getBoolean(KEY_TERMINAL_ENABLED, false)
 
             val theme = try {
                 AppThemeMode.valueOf(savedTheme ?: AppThemeMode.DEVELOPER.name)
@@ -168,7 +171,11 @@ object SettingsRepository {
             } catch (_: Throwable) {
                 AppFontScale.COMPACT
             }
-            _state.value = AppSettingsState(themeMode = theme, fontScale = scale)
+            _state.value = AppSettingsState(
+                themeMode = theme,
+                fontScale = scale,
+                terminalEnabled = terminalOn
+            )
             initialized = true
         }
     }
@@ -189,6 +196,15 @@ object SettingsRepository {
             .putString(KEY_FONT_SCALE, fontScale.name)
             .apply()
         _state.value = _state.value.copy(fontScale = fontScale)
+    }
+
+    fun setTerminalEnabled(context: Context, enabled: Boolean) {
+        init(context)
+        context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TERMINAL_ENABLED, enabled)
+            .apply()
+        _state.value = _state.value.copy(terminalEnabled = enabled)
     }
 }
 
