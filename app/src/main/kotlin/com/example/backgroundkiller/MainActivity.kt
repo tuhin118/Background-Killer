@@ -37,10 +37,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,6 +82,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ShellExecutor.init(this)
         SettingsRepository.init(this)
+        UpdateChecker.init(this)
         try {
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
         } catch (_: Throwable) {
@@ -89,6 +92,11 @@ class MainActivity : ComponentActivity() {
                 MainApp(shizukuEventTick = shizukuPermissionEvent.value)
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        UpdateChecker.refreshInstallPermissionState(this)
     }
 
     override fun onDestroy() {
@@ -115,13 +123,11 @@ fun MainApp(shizukuEventTick: Int) {
         mutableStateOf((context as? Activity)?.intent?.getStringExtra("OPEN_SCREEN") ?: "dashboard")
     }
 
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var newVersion by remember { mutableStateOf("") }
-    var downloadUrl by remember { mutableStateOf("") }
-
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
     var interruptedJob by remember { mutableStateOf<ActiveJobRecord?>(null) }
     var journalWarning by remember { mutableStateOf<String?>(null) }
+
+    val updateState by UpdateChecker.uiState.collectAsState()
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -162,11 +168,7 @@ fun MainApp(shizukuEventTick: Int) {
         interruptedJob = startupCheck.first
         journalWarning = startupCheck.second
 
-        UpdateChecker.checkForUpdate(context) { version, url ->
-            newVersion = version
-            downloadUrl = url
-            showUpdateDialog = true
-        }
+        UpdateChecker.checkOnAppLaunchIfDue(context)
     }
 
     BackHandler(enabled = currentScreen != "dashboard") {
@@ -284,7 +286,7 @@ fun MainApp(shizukuEventTick: Int) {
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
                 ) {
-                    Text("RESUME", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
+                    Text("Resume", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -305,7 +307,7 @@ fun MainApp(shizukuEventTick: Int) {
                                 )
                             }
                         ) {
-                            Text("RESTORE", color = palette.accentRed)
+                            Text("Restore", color = palette.accentRed)
                         }
                     }
                     TextButton(
@@ -314,7 +316,7 @@ fun MainApp(shizukuEventTick: Int) {
                             interruptedJob = null
                         }
                     ) {
-                        Text("DISMISS", color = palette.textSecondary)
+                        Text("Dismiss", color = palette.textSecondary)
                     }
                 }
             },
@@ -322,45 +324,26 @@ fun MainApp(shizukuEventTick: Int) {
         )
     }
 
-    if (showUpdateDialog) {
-        AlertDialog(
-            onDismissRequest = { showUpdateDialog = false },
-            title = {
-                Text(
-                    text = "New Update Available!",
-                    color = palette.accentGreen,
-                    fontFamily = palette.fontFamily,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = "Version $newVersion is available.",
-                    color = palette.textPrimary,
-                    fontFamily = palette.fontFamily,
-                    fontSize = 14.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
-                        } catch (_: Throwable) {
-                        }
-                        showUpdateDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
-                ) {
-                    Text("UPDATE NOW", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUpdateDialog = false }) {
-                    Text("LATER", color = palette.textSecondary)
-                }
-            },
-            containerColor = palette.surface
+    val showOverlayUpdateModal = currentScreen != "settings" && (
+        updateState is UpdateUiState.Available ||
+            updateState is UpdateUiState.Downloading ||
+            updateState is UpdateUiState.Verifying ||
+            updateState is UpdateUiState.ReadyToInstall ||
+            updateState is UpdateUiState.DeferredByOperation ||
+            updateState is UpdateUiState.PermissionRequired ||
+            updateState is UpdateUiState.InstallerLaunched ||
+            (updateState is UpdateUiState.Error && (updateState as UpdateUiState.Error).metadata != null)
+        )
+
+    if (showOverlayUpdateModal) {
+        UpdateActionDialog(
+            state = updateState,
+            onDownload = { meta -> UpdateChecker.startDownloadAndVerify(context, meta) },
+            onCancelDownload = { UpdateChecker.cancelDownload() },
+            onInstall = { UpdateChecker.launchInstallerIfSafe(context) },
+            onGrantPermission = { UpdateChecker.openUnknownAppSourcesSettings(context) },
+            onRetryConflictCheck = { UpdateChecker.refreshInstallPermissionState(context) },
+            onDismiss = { UpdateChecker.dismissUpdateUi(context) }
         )
     }
 
@@ -432,6 +415,235 @@ fun MainApp(shizukuEventTick: Int) {
 }
 
 @Composable
+private fun UpdateActionDialog(
+    state: UpdateUiState,
+    onDownload: (UpdateMetadata) -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstall: () -> Unit,
+    onGrantPermission: () -> Unit,
+    onRetryConflictCheck: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalAppPalette.current
+    val title = when (state) {
+        is UpdateUiState.Available -> "Update Available"
+        is UpdateUiState.Downloading -> "Downloading Update"
+        is UpdateUiState.Verifying -> "Verifying Package"
+        is UpdateUiState.ReadyToInstall -> "Ready to Install"
+        is UpdateUiState.DeferredByOperation -> "Installation Paused"
+        is UpdateUiState.PermissionRequired -> "Permission Required"
+        is UpdateUiState.InstallerLaunched -> "Installer Opened"
+        is UpdateUiState.Error -> "Update Error"
+        else -> "App Update"
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (state !is UpdateUiState.Downloading && state !is UpdateUiState.Verifying) {
+                onDismiss()
+            }
+        },
+        title = {
+            Text(
+                text = title,
+                color = if (state is UpdateUiState.Error) palette.accentRed else palette.accentCyan,
+                fontFamily = palette.fontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                when (state) {
+                    is UpdateUiState.Available -> {
+                        val meta = state.metadata
+                        Text(
+                            text = "v${state.currentVersion} -> v${meta.versionName} (Build ${meta.versionCode})",
+                            color = palette.accentGreen,
+                            fontFamily = palette.fontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Download size: ${UpdateChecker.formatMb(meta.apkSizeBytes)}",
+                            color = palette.textSecondary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 12.sp
+                        )
+                        if (meta.releaseNotes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = meta.releaseNotes,
+                                color = palette.textPrimary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    is UpdateUiState.Downloading -> {
+                        Text(
+                            text = "${UpdateChecker.formatMb(state.downloadedBytes)} / ${UpdateChecker.formatMb(state.totalBytes)} (${state.progressPercent}%)",
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { (state.progressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = palette.accentCyan,
+                            trackColor = palette.surfaceAlt
+                        )
+                    }
+                    is UpdateUiState.Verifying -> {
+                        Text(
+                            text = state.stage,
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = palette.accentGreen,
+                            trackColor = palette.surfaceAlt
+                        )
+                    }
+                    is UpdateUiState.ReadyToInstall -> {
+                        Text(
+                            text = "Package v${state.metadata.versionName} passed SHA-256 and signature checks.",
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                    is UpdateUiState.DeferredByOperation -> {
+                        Text(
+                            text = "Update is verified, but cannot install now: ${state.reason}",
+                            color = palette.accentOrange,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                    is UpdateUiState.PermissionRequired -> {
+                        Text(
+                            text = "Grant 'Install unknown apps' permission in Android Settings to continue installation.",
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                    is UpdateUiState.InstallerLaunched -> {
+                        Text(
+                            text = "System package installer opened. Confirm or cancel installation there.",
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                    is UpdateUiState.Error -> {
+                        Text(
+                            text = state.message,
+                            color = palette.accentRed,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 13.sp
+                        )
+                    }
+                    else -> {}
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is UpdateUiState.Available -> {
+                    Button(
+                        onClick = { onDownload(state.metadata) },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
+                    ) {
+                        Text("Download", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is UpdateUiState.ReadyToInstall -> {
+                    Button(
+                        onClick = onInstall,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
+                    ) {
+                        Text("Install", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is UpdateUiState.DeferredByOperation -> {
+                    Button(
+                        onClick = onRetryConflictCheck,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
+                    ) {
+                        Text("Recheck", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is UpdateUiState.PermissionRequired -> {
+                    Button(
+                        onClick = onGrantPermission,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
+                    ) {
+                        Text("Grant Permission", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is UpdateUiState.InstallerLaunched -> {
+                    Button(
+                        onClick = onInstall,
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
+                    ) {
+                        Text("Open Again", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is UpdateUiState.Error -> {
+                    val meta = state.metadata
+                    if (state.canRetryDownload && meta != null) {
+                        Button(
+                            onClick = { onDownload(meta) },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
+                        ) {
+                            Text("Retry", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = onDismiss,
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
+                        ) {
+                            Text("Close", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                else -> {}
+            }
+        },
+        dismissButton = {
+            when (state) {
+                is UpdateUiState.Downloading -> {
+                    TextButton(onClick = onCancelDownload) {
+                        Text("Cancel", color = palette.accentRed)
+                    }
+                }
+                is UpdateUiState.Verifying -> {}
+                else -> {
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = if (state is UpdateUiState.Available) "Later" else "Close",
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+        },
+        containerColor = palette.surface
+    )
+}
+
+@Composable
 fun MainDashboard(
     privilegeStatus: PrivilegeStatus,
     onNavigateToFreeze: () -> Unit,
@@ -474,7 +686,7 @@ fun MainDashboard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (palette.isDeveloper) "BACKGROUND KILLER //" else "BACKGROUND KILLER",
+                    text = "Background Killer",
                     color = palette.accentGreen,
                     fontFamily = palette.fontFamily,
                     fontSize = 18.sp,
@@ -501,7 +713,7 @@ fun MainDashboard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "SETTINGS",
+                    text = "Settings",
                     color = palette.accentCyan,
                     fontFamily = palette.fontFamily,
                     fontSize = 11.sp,
@@ -522,14 +734,14 @@ fun MainDashboard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "HUD::ACTIVE",
+                    text = "Mode: Developer",
                     color = palette.accentPurple,
                     fontFamily = palette.fontFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "PRIV::${privilegeStatus.name}",
+                    text = "Privilege: ${privilegeStatus.name}",
                     color = privButtonColor,
                     fontFamily = palette.fontFamily,
                     fontSize = 10.sp,
