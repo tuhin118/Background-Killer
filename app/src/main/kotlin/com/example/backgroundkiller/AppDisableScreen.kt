@@ -2,7 +2,6 @@ package com.example.backgroundkiller
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -43,17 +42,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+
+private data class DisableAppItem(
+    val packageName: String,
+    val label: String,
+    val isCurrentlyDisabled: Boolean
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,9 +67,9 @@ fun AppDisableScreen(onBack: () -> Unit) {
 
     val sharedPref = remember { context.getSharedPreferences("DisablePrefs", Context.MODE_PRIVATE) }
 
-    var appList by remember { mutableStateOf<List<ApplicationInfo>>(emptyList()) }
+    var allApps by remember { mutableStateOf<List<DisableAppItem>>(emptyList()) }
     var blacklist by remember {
-        mutableStateOf(
+        mutableStateOf<Set<String>>(
             HashSet(sharedPref.getStringSet("disable_blacklist", emptySet()) ?: emptySet())
         )
     }
@@ -80,12 +83,25 @@ fun AppDisableScreen(onBack: () -> Unit) {
 
     suspend fun refreshData() {
         val loaded = withContext(Dispatchers.IO) {
+            AppIconCache.init(context)
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
-            val eligible = AppOperationService.getEligibleDisableApps(context)
+            val pm = context.packageManager
+            val eligible = AppOperationService.getEligibleDisableApps(context).map { app ->
+                val label = try {
+                    pm.getApplicationLabel(app).toString()
+                } catch (_: Throwable) {
+                    app.packageName
+                }
+                DisableAppItem(
+                    packageName = app.packageName,
+                    label = label,
+                    isCurrentlyDisabled = !app.enabled
+                )
+            }.sortedBy { it.label.lowercase() }
             val disabledMap = OperationJournal.getManagedDisabledMap(context)
             Pair(eligible, disabledMap.size)
         }
-        appList = loaded.first
+        allApps = loaded.first
         managedDisabledCount = loaded.second
     }
 
@@ -99,19 +115,13 @@ fun AppDisableScreen(onBack: () -> Unit) {
         }
     }
 
-    val filteredApps = remember(appList, searchQuery) {
-        val pm = context.packageManager
+    val filteredApps = remember(allApps, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            appList
+            allApps
         } else {
-            appList.filter { app ->
-                val name = try {
-                    pm.getApplicationLabel(app).toString().lowercase()
-                } catch (_: Throwable) {
-                    app.packageName.lowercase()
-                }
-                name.contains(q) || app.packageName.lowercase().contains(q)
+            allApps.filter { item ->
+                item.label.lowercase().contains(q) || item.packageName.lowercase().contains(q)
             }
         }
     }
@@ -154,17 +164,6 @@ fun AppDisableScreen(onBack: () -> Unit) {
 
     if (isThisScreenOp && (opState.isRunning || opState.isDone)) {
         val isRestore = opState.jobType == OperationType.RESTORE_DISABLE
-        val currentIconBitmap = remember(opState.currentPackage) {
-            if (opState.currentPackage.isBlank()) {
-                null
-            } else {
-                try {
-                    context.packageManager.getApplicationIcon(opState.currentPackage).toBitmap()
-                } catch (_: Throwable) {
-                    null
-                }
-            }
-        }
 
         Column(
             modifier = Modifier
@@ -186,9 +185,10 @@ fun AppDisableScreen(onBack: () -> Unit) {
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(bottom = 20.dp)
                         )
-                        currentIconBitmap?.let { bitmap ->
+                        if (opState.currentPackage.isNotBlank()) {
+                            val cachedIcon = rememberCachedAppIcon(opState.currentPackage)
                             Image(
-                                bitmap = bitmap.asImageBitmap(),
+                                bitmap = cachedIcon,
                                 contentDescription = null,
                                 modifier = Modifier.size(96.dp)
                             )
@@ -254,7 +254,10 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     }
                 }
             }
-            LiveTerminalBox(modifier = Modifier.padding(16.dp))
+            SharedCommandTerminal(
+                modifier = Modifier.padding(16.dp),
+                defaultExpanded = true
+            )
         }
     } else {
         Column(
@@ -333,91 +336,21 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(items = filteredApps, key = { it.packageName }) { app ->
-                    val isChecked = blacklist.contains(app.packageName)
-                    val isCurrentlyDisabled = !app.enabled
-                    val appName = remember(app.packageName, isCurrentlyDisabled) {
-                        try {
-                            context.packageManager.getApplicationLabel(app).toString()
-                        } catch (_: Throwable) {
-                            app.packageName
-                        }
-                    }
-                    val icon = remember(app.packageName) {
-                        try {
-                            context.packageManager.getApplicationIcon(app).toBitmap(96, 96).asImageBitmap()
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
-                            .border(
-                                1.dp,
-                                if (isChecked || isCurrentlyDisabled) palette.accentRed else palette.borderSubtle,
-                                RoundedCornerShape(palette.cardCorner)
-                            )
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            if (icon != null) {
-                                Image(
-                                    bitmap = icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(32.dp)
-                                )
+                items(items = filteredApps, key = { it.packageName }) { item ->
+                    val isChecked = blacklist.contains(item.packageName)
+                    DisableAppRow(
+                        item = item,
+                        isChecked = isChecked,
+                        onToggle = { checked ->
+                            val newList = if (checked) {
+                                HashSet(blacklist).apply { add(item.packageName) }
                             } else {
-                                Box(modifier = Modifier.size(32.dp))
+                                HashSet(blacklist).apply { remove(item.packageName) }
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = appName,
-                                    color = palette.textPrimary,
-                                    fontFamily = palette.fontFamily,
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (isCurrentlyDisabled) {
-                                    Text(
-                                        text = "DISABLED",
-                                        color = palette.accentRed,
-                                        fontFamily = palette.fontFamily,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                            blacklist = newList
+                            sharedPref.edit().putStringSet("disable_blacklist", newList).apply()
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = isChecked,
-                            onCheckedChange = { checked ->
-                                val newList = if (checked) {
-                                    HashSet(blacklist).apply { add(app.packageName) }
-                                } else {
-                                    HashSet(blacklist).apply { remove(app.packageName) }
-                                }
-                                blacklist = newList
-                                sharedPref.edit().putStringSet("disable_blacklist", newList).apply()
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = palette.onAccentRed,
-                                checkedTrackColor = palette.accentRed,
-                                uncheckedThumbColor = palette.textSecondary,
-                                uncheckedTrackColor = palette.surfaceAlt
-                            )
-                        )
-                    }
+                    )
                 }
             }
 
@@ -472,6 +405,77 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     )
                 }
             }
+
+            SharedCommandTerminal(
+                modifier = Modifier.padding(bottom = 8.dp),
+                defaultExpanded = false
+            )
         }
+    }
+}
+
+@Composable
+private fun DisableAppRow(
+    item: DisableAppItem,
+    isChecked: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val palette = LocalAppPalette.current
+    val icon = rememberCachedAppIcon(item.packageName)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+            .border(
+                1.dp,
+                if (isChecked || item.isCurrentlyDisabled) palette.accentRed else palette.borderSubtle,
+                RoundedCornerShape(palette.cardCorner)
+            )
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.label,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (item.isCurrentlyDisabled) {
+                    Text(
+                        text = "DISABLED",
+                        color = palette.accentRed,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = isChecked,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = palette.onAccentRed,
+                checkedTrackColor = palette.accentRed,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.surfaceAlt
+            )
+        )
     }
 }
