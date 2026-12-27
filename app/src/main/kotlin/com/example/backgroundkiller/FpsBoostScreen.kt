@@ -165,9 +165,5 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                 )
             }
         }
-
-        Spacer(modifier = Modifier.height(16.dp))
-        LiveTerminalBox()
-        Spacer(modifier = Modifier.height(12.dp))
     }
 }
