@@ -80,6 +80,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LogManager.init(this)
+        AppIconCache.init(this)
         ShellExecutor.init(this)
         SettingsRepository.init(this)
         UpdateChecker.init(this)
@@ -872,7 +874,7 @@ fun MainDashboard(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        LiveTerminalBox()
+        SharedCommandTerminal(defaultExpanded = true)
 
         Spacer(modifier = Modifier.height(10.dp))
         Text(
