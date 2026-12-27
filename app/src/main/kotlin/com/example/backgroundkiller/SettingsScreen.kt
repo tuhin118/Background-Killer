@@ -29,6 +29,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -241,6 +243,69 @@ fun SettingsScreen(onBack: () -> Unit) {
                         )
                     }
                 }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        Text(
+            text = "Command Terminal",
+            color = palette.textSecondary,
+            fontFamily = palette.fontFamily,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(bottom = 8.dp)
+        )
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    SettingsRepository.setTerminalEnabled(context, !settings.terminalEnabled)
+                },
+            colors = CardDefaults.cardColors(containerColor = palette.surface),
+            shape = RoundedCornerShape(palette.cardCorner),
+            border = BorderStroke(
+                1.dp,
+                if (settings.terminalEnabled) palette.accentCyan else palette.borderSubtle
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Show Embedded Command Table",
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "Displays read-only history on Home, Freeze, and Disable screens. Command history continues recording while OFF.",
+                        color = palette.textSecondary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 11.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.terminalEnabled,
+                    onCheckedChange = { enabled ->
+                        SettingsRepository.setTerminalEnabled(context, enabled)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = palette.onAccentCyan,
+                        checkedTrackColor = palette.accentCyan,
+                        uncheckedThumbColor = palette.textSecondary,
+                        uncheckedTrackColor = palette.surfaceAlt
+                    )
+                )
             }
         }
 
