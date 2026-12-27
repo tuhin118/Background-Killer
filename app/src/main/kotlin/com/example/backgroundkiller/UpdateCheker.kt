@@ -176,6 +176,7 @@ object UpdateChecker {
 
     private var activeForegroundCheckToken: RequestCancelToken? = null
     private var activeDownloadToken: RequestCancelToken? = null
+    private var activeDownloadMetadata: UpdateMetadata? = null
 
     @Volatile
     private var initialized = false
@@ -263,24 +264,24 @@ object UpdateChecker {
         val appCtx = context.applicationContext
         init(appCtx)
 
-        synchronized(lifecycleLock) {
-            if (activeDownloadToken != null) return
-            if (!manual && activeForegroundCheckToken != null) return
-        }
-
         if (!isNetworkAvailable(appCtx)) {
-            if (manual) {
-                _uiState.value = UpdateUiState.Error("No internet connection.")
+            synchronized(lifecycleLock) {
+                if (manual && activeDownloadToken == null) {
+                    _uiState.value = UpdateUiState.Error("No internet connection.")
+                }
             }
             return
         }
 
-        val myGen = checkGeneration.incrementAndGet()
+        val myGen: Long
         val token = RequestCancelToken()
         val previousToken: RequestCancelToken?
 
         synchronized(lifecycleLock) {
             if (activeDownloadToken != null) return
+            if (!manual && activeForegroundCheckToken != null) return
+
+            myGen = checkGeneration.incrementAndGet()
             previousToken = activeForegroundCheckToken
             activeForegroundCheckToken = token
             if (manual) {
@@ -295,16 +296,16 @@ object UpdateChecker {
                     context = appCtx,
                     cancelToken = token
                 )
-                if (token.isCancelled() || checkGeneration.get() != myGen) {
-                    return@Thread
-                }
-
                 val now = System.currentTimeMillis()
                 val currentVer = getCurrentVersion(appCtx)
                 val currentCode = getCurrentVersionCode(appCtx)
 
                 synchronized(lifecycleLock) {
-                    if (token.isCancelled() || checkGeneration.get() != myGen || activeDownloadToken != null) {
+                    if (token.isCancelled() ||
+                        checkGeneration.get() != myGen ||
+                        activeForegroundCheckToken !== token ||
+                        activeDownloadToken != null
+                    ) {
                         return@Thread
                     }
                     val currentUi = _uiState.value
@@ -357,11 +358,14 @@ object UpdateChecker {
                     }
                 }
             } catch (t: Throwable) {
-                if (!token.isCancelled() && checkGeneration.get() == myGen && manual) {
-                    synchronized(lifecycleLock) {
-                        if (!token.isCancelled() && activeDownloadToken == null) {
-                            _uiState.value = UpdateUiState.Error(t.message ?: "Update check error")
-                        }
+                synchronized(lifecycleLock) {
+                    if (!token.isCancelled() &&
+                        checkGeneration.get() == myGen &&
+                        activeForegroundCheckToken === token &&
+                        activeDownloadToken == null &&
+                        manual
+                    ) {
+                        _uiState.value = UpdateUiState.Error(t.message ?: "Update check error")
                     }
                 }
             } finally {
@@ -381,58 +385,51 @@ object UpdateChecker {
         val appCtx = context.applicationContext
         init(appCtx)
 
-        val conflict = getOperationConflictReason(appCtx)
-        if (conflict != null) {
-            _uiState.value = UpdateUiState.Error(
-                message = "Download blocked: $conflict",
-                canRetryDownload = true,
-                metadata = metadata
-            )
-            return
-        }
-
-        if (!isNetworkAvailable(appCtx)) {
-            _uiState.value = UpdateUiState.Error(
-                message = "No internet connection.",
-                canRetryDownload = true,
-                metadata = metadata
-            )
-            return
-        }
-
-        if (!isAllowedGitHubHttpsUrl(metadata.apkUrl)) {
-            _uiState.value = UpdateUiState.Error(
-                message = "Blocked untrusted or non-HTTPS APK URL.",
-                canRetryDownload = false,
-                metadata = metadata
-            )
-            return
-        }
-
-        val updatesDir = getUpdatesDir(appCtx)
-        val requiredBytes = (metadata.apkSizeBytes * 2L) + STORAGE_MARGIN_BYTES
-        val availableBytes = getAvailableBytes(updatesDir)
-        if (availableBytes < requiredBytes) {
-            val needMb = formatMb(requiredBytes)
-            val freeMb = formatMb(availableBytes)
-            _uiState.value = UpdateUiState.Error(
-                message = "Insufficient storage space (need $needMb, available $freeMb).",
-                canRetryDownload = false,
-                metadata = metadata
-            )
-            return
-        }
-
-        val myDownloadGen = downloadGeneration.incrementAndGet()
         val token = RequestCancelToken()
+        val myDownloadGen: Long
         val staleCheckToken: RequestCancelToken?
 
+        // Atomic active-download check + validation + generation assignment under lifecycleLock
         synchronized(lifecycleLock) {
-            if (activeDownloadToken != null) return
+            if (activeDownloadToken != null) {
+                return
+            }
+
+            val conflict = getOperationConflictReason(appCtx)
+            if (conflict != null) {
+                _uiState.value = UpdateUiState.Error(
+                    message = "Download blocked: $conflict",
+                    canRetryDownload = true,
+                    metadata = metadata
+                )
+                return
+            }
+
+            if (!isNetworkAvailable(appCtx)) {
+                _uiState.value = UpdateUiState.Error(
+                    message = "No internet connection.",
+                    canRetryDownload = true,
+                    metadata = metadata
+                )
+                return
+            }
+
+            if (!isAllowedGitHubHttpsUrl(metadata.apkUrl)) {
+                _uiState.value = UpdateUiState.Error(
+                    message = "Blocked untrusted or non-HTTPS APK URL.",
+                    canRetryDownload = false,
+                    metadata = metadata
+                )
+                return
+            }
+
+            myDownloadGen = downloadGeneration.incrementAndGet()
             activeDownloadToken = token
+            activeDownloadMetadata = metadata
             staleCheckToken = activeForegroundCheckToken
             activeForegroundCheckToken = null
             checkGeneration.incrementAndGet()
+
             _uiState.value = UpdateUiState.Downloading(
                 metadata = metadata,
                 downloadedBytes = 0L,
@@ -443,10 +440,26 @@ object UpdateChecker {
         staleCheckToken?.cancel()
 
         val worker = Thread {
+            val updatesDir = getUpdatesDir(appCtx)
             val tmpFile = File(updatesDir, TMP_APK_NAME)
             val verifiedFile = File(updatesDir, VERIFIED_APK_NAME)
             var connection: HttpURLConnection? = null
             try {
+                val requiredBytes = (metadata.apkSizeBytes * 2L) + STORAGE_MARGIN_BYTES
+                val availableBytes = getAvailableBytes(updatesDir)
+                if (availableBytes < requiredBytes) {
+                    val needMb = formatMb(requiredBytes)
+                    val freeMb = formatMb(availableBytes)
+                    publishDownloadState(token, myDownloadGen) {
+                        UpdateUiState.Error(
+                            message = "Insufficient storage space (need $needMb, available $freeMb).",
+                            canRetryDownload = false,
+                            metadata = metadata
+                        )
+                    }
+                    return@Thread
+                }
+
                 deleteFileQuietly(tmpFile)
                 deleteFileQuietly(verifiedFile)
 
@@ -461,7 +474,7 @@ object UpdateChecker {
                     throw IOException("Download cancelled")
                 }
                 if (connection == null) {
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = openResult.errorMessage ?: "Failed to connect to download server.",
                             canRetryDownload = true,
@@ -473,7 +486,7 @@ object UpdateChecker {
 
                 val contentType = (connection.contentType ?: "").lowercase(Locale.US)
                 if (contentType.contains("text/html")) {
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = "Invalid server response (HTML received instead of APK).",
                             canRetryDownload = true,
@@ -489,7 +502,7 @@ object UpdateChecker {
                     connection.contentLength.toLong()
                 }
                 if (contentLength > 0L && contentLength != metadata.apkSizeBytes) {
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = "Download size mismatch against metadata.",
                             canRetryDownload = false,
@@ -517,14 +530,16 @@ object UpdateChecker {
                             output.write(buffer, 0, bytesRead)
 
                             val pct = ((totalRead * 100L) / metadata.apkSizeBytes).toInt().coerceIn(0, 100)
-                            if (pct != lastProgressEmit && !token.isCancelled() && downloadGeneration.get() == myDownloadGen) {
+                            if (pct != lastProgressEmit) {
                                 lastProgressEmit = pct
-                                _uiState.value = UpdateUiState.Downloading(
-                                    metadata = metadata,
-                                    downloadedBytes = totalRead,
-                                    totalBytes = metadata.apkSizeBytes,
-                                    progressPercent = pct
-                                )
+                                publishDownloadState(token, myDownloadGen) {
+                                    UpdateUiState.Downloading(
+                                        metadata = metadata,
+                                        downloadedBytes = totalRead,
+                                        totalBytes = metadata.apkSizeBytes,
+                                        progressPercent = pct
+                                    )
+                                }
                             }
                         }
                         output.flush()
@@ -538,7 +553,7 @@ object UpdateChecker {
 
                 if (totalRead != metadata.apkSizeBytes) {
                     deleteFileQuietly(tmpFile)
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = "Download incomplete ($totalRead / ${metadata.apkSizeBytes} bytes).",
                             canRetryDownload = true,
@@ -548,7 +563,9 @@ object UpdateChecker {
                     return@Thread
                 }
 
-                _uiState.value = UpdateUiState.Verifying(metadata, "Verifying SHA-256 checksum...")
+                publishDownloadState(token, myDownloadGen) {
+                    UpdateUiState.Verifying(metadata, "Verifying SHA-256 checksum...")
+                }
                 val actualSha256 = computeFileSha256(tmpFile)
                 if (token.isCancelled() || downloadGeneration.get() != myDownloadGen) {
                     throw IOException("Download cancelled")
@@ -556,7 +573,7 @@ object UpdateChecker {
                 if (!actualSha256.equals(metadata.sha256, ignoreCase = true)) {
                     deleteFileQuietly(tmpFile)
                     LogManager.logCommand("UPDATE_VERIFY", false, CommandType.APP_API, "SHA-256 mismatch")
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = "Security check failed: SHA-256 checksum mismatch.",
                             canRetryDownload = false,
@@ -566,7 +583,9 @@ object UpdateChecker {
                     return@Thread
                 }
 
-                _uiState.value = UpdateUiState.Verifying(metadata, "Verifying APK package and signature...")
+                publishDownloadState(token, myDownloadGen) {
+                    UpdateUiState.Verifying(metadata, "Verifying APK package and signature...")
+                }
                 val securityError = verifyDownloadedApkSecurity(appCtx, tmpFile, metadata)
                 if (token.isCancelled() || downloadGeneration.get() != myDownloadGen) {
                     throw IOException("Download cancelled")
@@ -574,7 +593,7 @@ object UpdateChecker {
                 if (securityError != null) {
                     deleteFileQuietly(tmpFile)
                     LogManager.logCommand("UPDATE_VERIFY", false, CommandType.APP_API, securityError)
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = securityError,
                             canRetryDownload = false,
@@ -586,7 +605,7 @@ object UpdateChecker {
 
                 if (!tmpFile.renameTo(verifiedFile)) {
                     deleteFileQuietly(tmpFile)
-                    publishDownloadTerminalState(token, myDownloadGen) {
+                    publishDownloadState(token, myDownloadGen) {
                         UpdateUiState.Error(
                             message = "Failed to finalize verified update file.",
                             canRetryDownload = true,
@@ -609,7 +628,7 @@ object UpdateChecker {
                 )
 
                 val postConflict = getOperationConflictReason(appCtx)
-                publishDownloadTerminalState(token, myDownloadGen) {
+                publishDownloadState(token, myDownloadGen) {
                     if (postConflict != null) {
                         UpdateUiState.DeferredByOperation(
                             metadata = metadata,
@@ -635,16 +654,12 @@ object UpdateChecker {
                     "Download failed: ${t.message ?: "Network or storage error"}"
                 }
                 LogManager.logCommand("UPDATE_DOWNLOAD", false, CommandType.APP_API, msg)
-                if (downloadGeneration.get() == myDownloadGen) {
-                    synchronized(lifecycleLock) {
-                        if (downloadGeneration.get() == myDownloadGen) {
-                            _uiState.value = UpdateUiState.Error(
-                                message = msg,
-                                canRetryDownload = true,
-                                metadata = metadata
-                            )
-                        }
-                    }
+                publishDownloadState(token, myDownloadGen) {
+                    UpdateUiState.Error(
+                        message = msg,
+                        canRetryDownload = true,
+                        metadata = metadata
+                    )
                 }
             } finally {
                 token.detachConnection(connection)
@@ -652,6 +667,7 @@ object UpdateChecker {
                 synchronized(lifecycleLock) {
                     if (activeDownloadToken === token) {
                         activeDownloadToken = null
+                        activeDownloadMetadata = null
                     }
                 }
             }
@@ -660,13 +676,16 @@ object UpdateChecker {
         worker.start()
     }
 
-    private fun publishDownloadTerminalState(
+    private fun publishDownloadState(
         token: RequestCancelToken,
         myGen: Long,
         stateProvider: () -> UpdateUiState
     ) {
         synchronized(lifecycleLock) {
-            if (!token.isCancelled() && downloadGeneration.get() == myGen) {
+            if (!token.isCancelled() &&
+                downloadGeneration.get() == myGen &&
+                activeDownloadToken === token
+            ) {
                 _uiState.value = stateProvider()
             }
         }
@@ -675,31 +694,42 @@ object UpdateChecker {
     fun cancelDownload() {
         val tokenToCancel: RequestCancelToken?
         synchronized(lifecycleLock) {
-            downloadGeneration.incrementAndGet()
             tokenToCancel = activeDownloadToken
+            if (tokenToCancel != null) {
+                val meta = activeDownloadMetadata
+                downloadGeneration.incrementAndGet()
+                activeDownloadToken = null
+                activeDownloadMetadata = null
+                _uiState.value = UpdateUiState.Error(
+                    message = "Download cancelled.",
+                    canRetryDownload = true,
+                    metadata = meta
+                )
+            }
         }
         tokenToCancel?.cancel()
     }
 
     fun dismissUpdateUi(context: Context) {
         val appCtx = context.applicationContext
+        val checkToken: RequestCancelToken?
         synchronized(lifecycleLock) {
             if (activeDownloadToken != null) return
             checkGeneration.incrementAndGet()
-            val checkToken = activeForegroundCheckToken
+            checkToken = activeForegroundCheckToken
             activeForegroundCheckToken = null
-            checkToken?.cancel()
             _uiState.value = UpdateUiState.Idle(
                 currentVersion = getCurrentVersion(appCtx),
                 currentVersionCode = getCurrentVersionCode(appCtx),
                 lastCheckedMs = getLastCheckedMs(appCtx)
             )
         }
+        checkToken?.cancel()
     }
 
     fun launchInstallerIfSafe(context: Context) {
         val appCtx = context.applicationContext
-        val currentState = _uiState.value
+        val currentState = synchronized(lifecycleLock) { _uiState.value }
         val (metadata, apkFile) = when (currentState) {
             is UpdateUiState.ReadyToInstall -> currentState.metadata to currentState.apkFile
             is UpdateUiState.DeferredByOperation -> currentState.metadata to currentState.apkFile
@@ -793,20 +823,22 @@ object UpdateChecker {
 
     fun refreshInstallPermissionState(context: Context) {
         val appCtx = context.applicationContext
-        val currentState = _uiState.value
-        if (currentState is UpdateUiState.PermissionRequired) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || appCtx.packageManager.canRequestPackageInstalls()) {
-                val conflict = getOperationConflictReason(appCtx)
-                _uiState.value = if (conflict != null) {
-                    UpdateUiState.DeferredByOperation(currentState.metadata, currentState.apkFile, conflict)
-                } else {
-                    UpdateUiState.ReadyToInstall(currentState.metadata, currentState.apkFile)
+        synchronized(lifecycleLock) {
+            val currentState = _uiState.value
+            if (currentState is UpdateUiState.PermissionRequired) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || appCtx.packageManager.canRequestPackageInstalls()) {
+                    val conflict = getOperationConflictReason(appCtx)
+                    _uiState.value = if (conflict != null) {
+                        UpdateUiState.DeferredByOperation(currentState.metadata, currentState.apkFile, conflict)
+                    } else {
+                        UpdateUiState.ReadyToInstall(currentState.metadata, currentState.apkFile)
+                    }
                 }
-            }
-        } else if (currentState is UpdateUiState.DeferredByOperation) {
-            val conflict = getOperationConflictReason(appCtx)
-            if (conflict == null) {
-                _uiState.value = UpdateUiState.ReadyToInstall(currentState.metadata, currentState.apkFile)
+            } else if (currentState is UpdateUiState.DeferredByOperation) {
+                val conflict = getOperationConflictReason(appCtx)
+                if (conflict == null) {
+                    _uiState.value = UpdateUiState.ReadyToInstall(currentState.metadata, currentState.apkFile)
+                }
             }
         }
     }
@@ -1039,7 +1071,6 @@ object UpdateChecker {
                     setRequestProperty("User-Agent", "BackgroundKiller-Android")
                 }
 
-                // Atomic register-if-not-cancelled prevents cancel() from missing an active socket
                 if (!cancelToken.attachConnection(conn)) {
                     conn.disconnect()
                     return ConnectionOpenResult(errorMessage = "Cancelled")
