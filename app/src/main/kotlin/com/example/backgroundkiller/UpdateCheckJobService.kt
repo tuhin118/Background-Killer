@@ -15,9 +15,19 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.net.HttpURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class UpdateCheckJobService : JobService() {
+
+    private class JobRunState(
+        val jobId: Int
+    ) {
+        val cancelled = AtomicBoolean(false)
+        val finished = AtomicBoolean(false)
+        val activeConnection = AtomicReference<HttpURLConnection?>(null)
+    }
 
     companion object {
         private const val JOB_ID = 4101
@@ -46,21 +56,36 @@ class UpdateCheckJobService : JobService() {
         }
     }
 
-    private val cancelled = AtomicBoolean(false)
+    private val activeRun = AtomicReference<JobRunState?>(null)
 
     override fun onStartJob(params: JobParameters?): Boolean {
-        cancelled.set(false)
+        val runState = JobRunState(params?.jobId ?: JOB_ID)
+        val previousRun = activeRun.getAndSet(runState)
+        if (previousRun != null) {
+            previousRun.cancelled.set(true)
+            previousRun.finished.set(true)
+            disconnectQuietlyAsync(previousRun.activeConnection.getAndSet(null))
+        }
+
         val worker = Thread {
             var reschedule = false
             try {
-                val metadata = UpdateChecker.checkBlockingForBackgroundJob(this@UpdateCheckJobService)
-                if (!cancelled.get() && metadata != null) {
+                val metadata = UpdateChecker.checkBlockingForBackgroundJob(
+                    context = this@UpdateCheckJobService,
+                    isCancelled = { runState.cancelled.get() },
+                    activeConnectionRef = runState.activeConnection
+                )
+                if (!runState.cancelled.get() && activeRun.get() === runState && metadata != null) {
                     postUpdateAvailableNotification(metadata)
                 }
             } catch (_: Throwable) {
-                reschedule = true
+                if (!runState.cancelled.get()) {
+                    reschedule = true
+                }
             } finally {
-                if (!cancelled.get()) {
+                disconnectQuietlyAsync(runState.activeConnection.getAndSet(null))
+                activeRun.compareAndSet(runState, null)
+                if (!runState.cancelled.get() && runState.finished.compareAndSet(false, true)) {
                     try {
                         jobFinished(params, reschedule)
                     } catch (_: Throwable) {
@@ -74,8 +99,26 @@ class UpdateCheckJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
-        cancelled.set(true)
+        val runState = activeRun.getAndSet(null)
+        if (runState != null) {
+            runState.cancelled.set(true)
+            runState.finished.set(true)
+            disconnectQuietlyAsync(runState.activeConnection.getAndSet(null))
+        }
         return true
+    }
+
+    private fun disconnectQuietlyAsync(connection: HttpURLConnection?) {
+        if (connection == null) return
+        Thread {
+            try {
+                connection.disconnect()
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun postUpdateAvailableNotification(metadata: UpdateMetadata) {
