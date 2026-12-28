@@ -13,7 +13,7 @@
     <!-- Boot Recovery Permission -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Package Visibility for Disabled & Non-Launcher Verification (Sideload/GitHub) -->
+    <!-- Package Visibility for Disabled, System & Game Verification -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -94,6 +94,12 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- Notification Action Receiver for Restoring Thermal/Game Policies -->
+        <receiver
+            android:name=".ThermalRestoreReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <!-- Periodic 24h Update Check JobService -->
         <service
