@@ -84,8 +84,14 @@ object ProtectedPackages {
 
     private val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
+    // Exact 3 OEM thermal/game packages allowed ONLY in Phase 2A.5 Global Mode
+    val reservedGlobalOemPackages = setOf(
+        "com.xiaomi.joyose",
+        "com.samsung.android.game.gos",
+        "com.vivo.gamecube"
+    )
+
     private val staticCriticalAndBlocklist = setOf(
-        // Core Android, Shizuku & Hard Blocklist
         "android",
         "moe.shizuku.privileged.api",
         "com.android.systemui",
@@ -112,7 +118,7 @@ object ProtectedPackages {
         "com.google.android.packageinstaller",
         "com.android.permissioncontroller",
         "com.google.android.permissioncontroller",
-        // Hard-blocked OEM thermal/power packages
+        // Hard-blocked OEM thermal/power packages (NEVER modified)
         "com.oplus.games",
         "com.miui.powerkeeper",
         "com.sec.android.sdhms",
@@ -143,7 +149,7 @@ object ProtectedPackages {
         "com.huawei.android.internal.app",
         "com.motorola.motodisplay",
         "com.motorola.systemserver",
-        // Phase 2A.5 Reserved Gaming Packages (never ordinary Freeze/Disable candidates)
+        // Phase 2A.5 Reserved Gaming Packages (blocked from ordinary Freeze/Disable)
         "com.xiaomi.joyose",
         "com.samsung.android.game.gos",
         "com.vivo.gamecube"
@@ -153,7 +159,6 @@ object ProtectedPackages {
         return packageName.length <= 255 && pkgRegex.matches(packageName)
     }
 
-    // Substring/alias hard guard so OEM variants of critical blocklist entries cannot slip through catalog matching
     fun isHardBlockedAlias(packageName: String): Boolean {
         val lower = packageName.lowercase()
         return lower.contains(".systemui") ||
@@ -172,7 +177,6 @@ object ProtectedPackages {
 
         val pm = context.packageManager
 
-        // Protect all HOME launcher packages
         try {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolvedHome = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -195,7 +199,6 @@ object ProtectedPackages {
             }
         }
 
-        // Protect default and enabled IME (keyboard) packages
         try {
             val defaultIme = Settings.Secure.getString(
                 context.contentResolver,
@@ -231,7 +234,6 @@ object ProtectedPackages {
         return info != null && (info.flags and ApplicationInfo.FLAG_PERSISTENT) != 0
     }
 
-    // Blocks new Freeze, Disable, or Force-Stop operations; never used to block existing Restore operations
     fun isProtectedForNewOperation(
         context: Context,
         packageName: String,
@@ -260,6 +262,7 @@ object ShellExecutor {
 
     private val userIdRegex = Regex("^[0-9]{1,5}$")
     private val allowedPmOps = setOf("suspend", "unsuspend", "disable-user", "default-state", "enable")
+    private val allowedGameModes = setOf("standard", "performance", "battery")
 
     private val privilegeMutex = Mutex()
     private val shizukuBindMutex = Mutex()
@@ -522,7 +525,47 @@ object ShellExecutor {
                     "Disallowed 'pm' command template"
                 }
             }
+            "cmd" -> validateCmdGameTemplate(args)
             else -> "Disallowed binary: ${args[0]}"
+        }
+    }
+
+    private fun validateCmdGameTemplate(args: List<String>): String? {
+        if (args.size < 4 || args[1] != "game") return "Disallowed 'cmd' template"
+        return when (args[2]) {
+            "list-modes", "list-configs" -> {
+                if (args.size == 4 && ProtectedPackages.isValidPackageName(args[3])) null
+                else "Disallowed 'cmd game ${args[2]}' template"
+            }
+            "mode" -> {
+                val validNoUser = args.size == 5 &&
+                    allowedGameModes.contains(args[3]) &&
+                    ProtectedPackages.isValidPackageName(args[4])
+                val validWithUser = args.size == 7 &&
+                    allowedGameModes.contains(args[3]) &&
+                    args[4] == "--user" &&
+                    userIdRegex.matches(args[5]) &&
+                    ProtectedPackages.isValidPackageName(args[6])
+                if (validNoUser || validWithUser) null else "Disallowed 'cmd game mode' template"
+            }
+            "set" -> {
+                val validWithUser = args.size == 8 &&
+                    args[3] == "--mode" &&
+                    allowedGameModes.contains(args[4]) &&
+                    args[5] == "--user" &&
+                    userIdRegex.matches(args[6]) &&
+                    ProtectedPackages.isValidPackageName(args[7])
+                if (validWithUser) null else "Disallowed 'cmd game set' template"
+            }
+            "reset" -> {
+                val validNoUser = args.size == 4 && ProtectedPackages.isValidPackageName(args[3])
+                val validWithUser = args.size == 6 &&
+                    args[3] == "--user" &&
+                    userIdRegex.matches(args[4]) &&
+                    ProtectedPackages.isValidPackageName(args[5])
+                if (validNoUser || validWithUser) null else "Disallowed 'cmd game reset' template"
+            }
+            else -> "Disallowed 'cmd game' subcommand"
         }
     }
 
@@ -854,6 +897,104 @@ object ShellExecutor {
         }
     }
 
+    // Strictly scoped to the 3 approved Phase 2A.5 Global Mode OEM thermal packages
+    suspend fun suspendReservedOemPackage(context: Context, packageName: String): VerifiedOpResult {
+        if (!ProtectedPackages.reservedGlobalOemPackages.contains(packageName) ||
+            ProtectedPackages.isHardBlockedAlias(packageName)
+        ) {
+            return VerifiedOpResult(false, blockedByPolicy = true, message = "Unsupported or hard-blocked OEM package: $packageName")
+        }
+
+        val before = readPackageState(context, packageName)
+        when (before.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(false, packageNotInstalled = true, message = "OEM package not installed: $packageName")
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(false, stateUnknown = true, message = "Package state unknown: ${before.errorMessage}")
+            }
+            PackagePresence.INSTALLED -> {
+                if (before.suspended) {
+                    return VerifiedOpResult(true, skippedAlreadyInState = true, message = "Already suspended externally: $packageName")
+                }
+                if ((before.enabledSetting != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT &&
+                        before.enabledSetting != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) || !before.isEnabled
+                ) {
+                    return VerifiedOpResult(false, blockedByPolicy = true, message = "OEM package is disabled; refusing suspend")
+                }
+            }
+        }
+
+        val provider = detectProvider(context, forceRefreshRoot = true)
+        if (provider == PrivilegeProvider.NONE) {
+            return VerifiedOpResult(false, privilegeLost = true, message = "Permission Required: Root or Shizuku unavailable")
+        }
+
+        val userIdStr = getCurrentAndroidUserId().toString()
+        executeCommand(context, listOf("am", "force-stop", packageName))
+
+        val suspendRes = executeCommand(context, listOf("pm", "suspend", "--user", userIdStr, packageName))
+        val after = readPackageState(context, packageName)
+        val verified = suspendRes.isExitSuccess && after.presence == PackagePresence.INSTALLED && after.suspended
+
+        return if (verified) {
+            VerifiedOpResult(
+                success = true,
+                message = "Global OEM Freeze verified for $packageName",
+                providerUsed = if (suspendRes.commandType == CommandType.ROOT) PrivilegeProvider.ROOT else PrivilegeProvider.SHIZUKU
+            )
+        } else {
+            val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
+            val detail = suspendRes.stderr.ifBlank { suspendRes.stdout.ifBlank { "Verification failed (suspended=${after.suspended})" } }
+            VerifiedOpResult(false, privilegeLost = privLost, message = detail)
+        }
+    }
+
+    suspend fun unsuspendReservedOemPackage(context: Context, packageName: String): VerifiedOpResult {
+        if (!ProtectedPackages.reservedGlobalOemPackages.contains(packageName) ||
+            ProtectedPackages.isHardBlockedAlias(packageName)
+        ) {
+            return VerifiedOpResult(false, blockedByPolicy = true, message = "Unsupported OEM package: $packageName")
+        }
+
+        val current = readPackageState(context, packageName)
+        when (current.presence) {
+            PackagePresence.NOT_INSTALLED -> {
+                return VerifiedOpResult(false, packageNotInstalled = true, message = "OEM package not installed: $packageName")
+            }
+            PackagePresence.UNKNOWN -> {
+                return VerifiedOpResult(false, stateUnknown = true, message = "Package state unknown: ${current.errorMessage}")
+            }
+            PackagePresence.INSTALLED -> {
+                if (!current.suspended) {
+                    return VerifiedOpResult(true, skippedAlreadyInState = true, message = "Already unsuspended: $packageName")
+                }
+            }
+        }
+
+        val provider = detectProvider(context, forceRefreshRoot = true)
+        if (provider == PrivilegeProvider.NONE) {
+            return VerifiedOpResult(false, privilegeLost = true, message = "Permission Required: Root or Shizuku unavailable")
+        }
+
+        val userIdStr = getCurrentAndroidUserId().toString()
+        val res = executeCommand(context, listOf("pm", "unsuspend", "--user", userIdStr, packageName))
+        val after = readPackageState(context, packageName)
+        val verified = res.isExitSuccess && after.presence == PackagePresence.INSTALLED && !after.suspended
+
+        return if (verified) {
+            VerifiedOpResult(
+                success = true,
+                message = "Global OEM Freeze restored for $packageName",
+                providerUsed = if (res.commandType == CommandType.ROOT) PrivilegeProvider.ROOT else PrivilegeProvider.SHIZUKU
+            )
+        } else {
+            val privLost = detectProvider(context, forceRefreshRoot = true) == PrivilegeProvider.NONE
+            val detail = res.stderr.ifBlank { res.stdout.ifBlank { "Verification failed (suspended=${after.suspended})" } }
+            VerifiedOpResult(false, privilegeLost = privLost, message = detail)
+        }
+    }
+
     suspend fun freezePackage(context: Context, packageName: String): VerifiedOpResult {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
             return VerifiedOpResult(false, blockedByPolicy = true, message = "Invalid package name: $packageName")
@@ -992,7 +1133,6 @@ object ShellExecutor {
         }
     }
 
-    // Restore never checks isProtectedForNewOperation / FLAG_PERSISTENT so existing journaled restores always proceed
     suspend fun restoreSuspendedPackage(
         context: Context,
         packageName: String,
