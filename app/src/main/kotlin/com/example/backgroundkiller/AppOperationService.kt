@@ -23,6 +23,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+data class FreezeCandidate(
+    val appInfo: ApplicationInfo,
+    val label: String,
+    val isSystemCatalogEntry: Boolean
+)
+
 data class OperationUiState(
     val isRunning: Boolean = false,
     val isDone: Boolean = false,
@@ -68,7 +74,9 @@ class AppOperationService : Service() {
             }
         }
 
-        fun getEligibleFreezeApps(context: Context): List<ApplicationInfo> {
+        // Single-pass LinkedHashMap deduplication keyed by exact case-sensitive packageName.
+        // Hard Blocklist / ProtectedPackages / FLAG_PERSISTENT run strictly BEFORE OEM Catalog matching.
+        fun getEligibleFreezeCandidates(context: Context): List<FreezeCandidate> {
             val pm = context.packageManager
             val protected = ProtectedPackages.getProtectedPackages(context)
             val apps = try {
@@ -76,20 +84,59 @@ class AppOperationService : Service() {
             } catch (_: Throwable) {
                 emptyList()
             }
-            return apps.filter { app ->
-                (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0 &&
-                    app.enabled &&
-                    !protected.contains(app.packageName) &&
-                    pm.getLaunchIntentForPackage(app.packageName) != null
-            }.sortedBy {
-                try {
-                    pm.getApplicationLabel(it).toString().lowercase()
-                } catch (_: Throwable) {
-                    it.packageName
+
+            val deduped = LinkedHashMap<String, FreezeCandidate>(apps.size)
+            for (app in apps) {
+                val pkg = app.packageName ?: continue
+                if (deduped.containsKey(pkg)) continue
+
+                // Safety gates BEFORE catalog lookup
+                if (!ProtectedPackages.isValidPackageName(pkg)) continue
+                if (ProtectedPackages.isHardBlockedAlias(pkg)) continue
+                if (protected.contains(pkg)) continue
+                if ((app.flags and ApplicationInfo.FLAG_PERSISTENT) != 0) continue
+                if (!app.enabled) continue
+
+                val isSystemOrUpdated = (app.flags and
+                    (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+
+                if (!isSystemOrUpdated) {
+                    if (pm.getLaunchIntentForPackage(pkg) == null) continue
+                    val label = try {
+                        pm.getApplicationLabel(app).toString().trim().ifEmpty { pkg }
+                    } catch (_: Throwable) {
+                        pkg
+                    }
+                    deduped[pkg] = FreezeCandidate(
+                        appInfo = app,
+                        label = label,
+                        isSystemCatalogEntry = false
+                    )
+                } else {
+                    val catalogEntry = OemSystemAppCatalog.findEntry(pkg) ?: continue
+                    val label = try {
+                        pm.getApplicationLabel(app).toString().trim().ifEmpty { catalogEntry.defaultName }
+                    } catch (_: Throwable) {
+                        catalogEntry.defaultName
+                    }
+                    deduped[pkg] = FreezeCandidate(
+                        appInfo = app,
+                        label = label,
+                        isSystemCatalogEntry = true
+                    )
                 }
             }
+
+            return deduped.values.sortedWith(
+                compareBy<FreezeCandidate>({ it.label.lowercase() }, { it.appInfo.packageName })
+            )
         }
 
+        fun getEligibleFreezeApps(context: Context): List<ApplicationInfo> {
+            return getEligibleFreezeCandidates(context).map { it.appInfo }
+        }
+
+        // Disable Apps retains existing user-app discovery with single-pass LinkedHashMap deduplication (no OEM Catalog)
         fun getEligibleDisableApps(context: Context): List<ApplicationInfo> {
             val pm = context.packageManager
             val protected = ProtectedPackages.getProtectedPackages(context)
@@ -111,18 +158,40 @@ class AppOperationService : Service() {
                 emptyList()
             }
 
-            return apps.filter { app ->
+            val deduped = LinkedHashMap<String, ApplicationInfo>(apps.size)
+            for (app in apps) {
+                val pkg = app.packageName ?: continue
+                if (deduped.containsKey(pkg)) continue
+
                 val isUserApp = (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0
-                val isManaged = managedDisabled.containsKey(app.packageName)
-                val isVisibleCandidate = launcherPackages.contains(app.packageName) || isManaged
-                isUserApp && isVisibleCandidate && !protected.contains(app.packageName)
-            }.sortedBy {
-                try {
-                    pm.getApplicationLabel(it).toString().lowercase()
-                } catch (_: Throwable) {
-                    it.packageName
+                val isManaged = managedDisabled.containsKey(pkg)
+                val isVisibleCandidate = launcherPackages.contains(pkg) || isManaged
+                if (!isUserApp || !isVisibleCandidate) continue
+
+                // Keep previously journaled managed apps visible for restoration;
+                // block protected/FLAG_PERSISTENT packages from becoming new Disable candidates
+                if (!isManaged) {
+                    if (!ProtectedPackages.isValidPackageName(pkg)) continue
+                    if (ProtectedPackages.isHardBlockedAlias(pkg)) continue
+                    if (protected.contains(pkg)) continue
+                    if ((app.flags and ApplicationInfo.FLAG_PERSISTENT) != 0) continue
                 }
+
+                deduped[pkg] = app
             }
+
+            return deduped.values.sortedWith(
+                compareBy<ApplicationInfo>(
+                    {
+                        try {
+                            pm.getApplicationLabel(it).toString().lowercase()
+                        } catch (_: Throwable) {
+                            it.packageName.lowercase()
+                        }
+                    },
+                    { it.packageName }
+                )
+            )
         }
     }
 
@@ -204,7 +273,8 @@ class AppOperationService : Service() {
             getSharedPreferences("FreezePrefs", Context.MODE_PRIVATE)
                 .getStringSet("freeze_whitelist", emptySet()) ?: emptySet()
         )
-        val candidates = getEligibleFreezeApps(this).filter { !whitelist.contains(it.packageName) }
+        // Identical eligibility logic as Freeze UI
+        val candidates = getEligibleFreezeCandidates(this).filter { !whitelist.contains(it.appInfo.packageName) }
 
         if (candidates.isEmpty()) {
             _uiState.value = OperationUiState(
@@ -217,13 +287,14 @@ class AppOperationService : Service() {
             return
         }
 
-        val journalItems = candidates.mapNotNull { app ->
-            val snap = ShellExecutor.readPackageState(this, app.packageName)
+        val journalItems = candidates.mapNotNull { candidate ->
+            val pkg = candidate.appInfo.packageName
+            val snap = ShellExecutor.readPackageState(this, pkg)
             if (snap.presence == PackagePresence.NOT_INSTALLED) {
                 null
             } else {
                 JournalItem(
-                    packageName = app.packageName,
+                    packageName = pkg,
                     targetOp = OperationType.FREEZE,
                     status = ItemOpStatus.PENDING,
                     originalSuspended = snap.suspended,
@@ -493,7 +564,6 @@ class AppOperationService : Service() {
 
             val currentSnap = ShellExecutor.readPackageState(this, item.packageName)
 
-            // Never mark UNKNOWN as restored or already in target state; preserve journal ownership
             if (currentSnap.presence == PackagePresence.UNKNOWN) {
                 failed++
                 processed++
@@ -535,8 +605,6 @@ class AppOperationService : Service() {
                 continue
             }
 
-            // Strictly match exact original state on Restore (0 == 0, 1 == 1);
-            // mismatch (e.g., original 0 vs current 1) falls through to ShellExecutor.restoreDisabledPackage()
             val alreadyMatchesTarget = when (job.jobType) {
                 OperationType.FREEZE -> currentSnap.suspended && !item.originalSuspended
                 OperationType.DISABLE -> !currentSnap.isEnabled &&
