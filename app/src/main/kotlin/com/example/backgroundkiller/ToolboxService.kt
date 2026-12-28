@@ -188,6 +188,15 @@ class ToolboxService : Service() {
         }
     }
 
+    private fun formatGlobalButtonState(info: GlobalOemInfo): Pair<String, Int> {
+        return when {
+            !info.isSupported -> Pair("GLOBAL FREEZE: UNSUPPORTED", neonRed)
+            info.isCurrentlySuspended && info.isOwnedByApp -> Pair("GLOBAL FREEZE: ON", neonGreen)
+            info.isCurrentlySuspended -> Pair("GLOBAL FREEZE: EXTERNAL", neonCyan)
+            else -> Pair("GLOBAL FREEZE: OFF", neonCyan)
+        }
+    }
+
     private fun openToolboxMenu() {
         if (menuRootView != null || !Settings.canDrawOverlays(this)) return
 
@@ -222,14 +231,14 @@ class ToolboxService : Service() {
         }
         panel.addView(headerTitle)
 
-        val aimBtn = createMenuButton("🎯  AIM SETTINGS", neonGreen)
+        val aimBtn = createMenuButton("Aim Settings", neonGreen)
         aimBtn.setOnClickListener {
             closeMenu()
             openAimSettingsMenu()
         }
         panel.addView(aimBtn)
 
-        val moveAimBtn = createMenuButton("✥  MOVE AIM POSITION", neonCyan)
+        val moveAimBtn = createMenuButton("Move Aim Position", neonCyan)
         moveAimBtn.setOnClickListener {
             try {
                 val intent = Intent(this, CrosshairMoverService::class.java)
@@ -244,31 +253,32 @@ class ToolboxService : Service() {
         }
         panel.addView(moveAimBtn)
 
-        val fpsPref = getSharedPreferences("FpsPrefs", Context.MODE_PRIVATE)
-        if (fpsPref.getBoolean("fps_boost", false)) {
-            fpsPref.edit().putBoolean("fps_boost", false).apply()
-        }
+        val initialInfo = ThermalPolicyEngine.inspectGlobalOemState(this)
+        val (initialLabel, initialColor) = formatGlobalButtonState(initialInfo)
+        val globalFreezeBtn = createMenuButton(initialLabel, initialColor)
+        var toggleRunning = false
 
-        val fpsBtn = createMenuButton("🔥 THERMAL MODE (PHASE 2A)", neonCyan)
-        fpsBtn.setOnClickListener {
+        globalFreezeBtn.setOnClickListener {
+            if (toggleRunning) return@setOnClickListener
+            toggleRunning = true
+            globalFreezeBtn.text = "GLOBAL FREEZE: WORKING..."
             serviceScope.launch {
-                val status = ShellExecutor.getPrivilegeStatus(this@ToolboxService)
-                val privilegeNote = when (status) {
-                    PrivilegeStatus.ROOT_ACTIVE -> "Root ready"
-                    PrivilegeStatus.SHIZUKU_CONNECTED -> "Shizuku ready"
-                    else -> "No Root/Shizuku"
-                }
-                LogManager.addLog("> Legacy thermal toggle disabled ($privilegeNote). Real OEM freeze coming in Phase 2A.")
+                val res = ThermalPolicyEngine.toggleGlobalOemFreeze(this@ToolboxService)
+                val updatedInfo = ThermalPolicyEngine.inspectGlobalOemState(this@ToolboxService)
+                val (newLabel, newColor) = formatGlobalButtonState(updatedInfo)
+                globalFreezeBtn.text = newLabel
+                globalFreezeBtn.setTextColor(newColor)
                 Toast.makeText(
                     this@ToolboxService,
-                    "Legacy placebo disabled ($privilegeNote). Real OEM control in Phase 2A.",
+                    "${res.outcome.label}: ${res.message}",
                     Toast.LENGTH_SHORT
                 ).show()
+                toggleRunning = false
             }
         }
-        panel.addView(fpsBtn)
+        panel.addView(globalFreezeBtn)
 
-        val closeBtn = createMenuButton("❌  CLOSE MENU", neonRed)
+        val closeBtn = createMenuButton("Close Menu", neonRed)
         closeBtn.setOnClickListener { closeMenu() }
         panel.addView(closeBtn)
 
@@ -336,13 +346,14 @@ class ToolboxService : Service() {
 
         val isAimRunning = isCrosshairRunning()
         val globalBtn = createMenuButton(
-            if (isAimRunning) "🟢 GLOBAL AIM: ON" else "🔴 GLOBAL AIM: OFF",
-            neonGreen
+            if (isAimRunning) "Global Aim: ON" else "Global Aim: OFF",
+            if (isAimRunning) neonGreen else neonRed
         )
         globalBtn.setOnClickListener {
             if (isCrosshairRunning()) {
                 stopService(Intent(this, CrosshairService::class.java))
-                globalBtn.text = "🔴 GLOBAL AIM: OFF"
+                globalBtn.text = "Global Aim: OFF"
+                globalBtn.setTextColor(neonRed)
             } else {
                 try {
                     val startIntent = Intent(this, CrosshairService::class.java)
@@ -351,7 +362,8 @@ class ToolboxService : Service() {
                     } else {
                         startService(startIntent)
                     }
-                    globalBtn.text = "🟢 GLOBAL AIM: ON"
+                    globalBtn.text = "Global Aim: ON"
+                    globalBtn.setTextColor(neonGreen)
                 } catch (_: Throwable) {
                 }
             }
@@ -412,7 +424,7 @@ class ToolboxService : Service() {
         }
         panel.addView(opSeekBar)
 
-        val closeBtn = createMenuButton("✅  APPLY & CLOSE", neonGreen)
+        val closeBtn = createMenuButton("Apply & Close", neonGreen)
         closeBtn.setOnClickListener {
             sharedPref.edit()
                 .putFloat("crosshair_size", currentSize)
