@@ -1,10 +1,14 @@
 package com.example.backgroundkiller
 
 import android.content.Context
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,15 +17,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,9 +47,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FpsBoostScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -44,17 +60,71 @@ fun FpsBoostScreen(onBack: () -> Unit) {
     val palette = LocalAppPalette.current
 
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
+    var globalInfo by remember {
+        mutableStateOf<GlobalOemInfo?>(null)
+    }
+    var gamesList by remember { mutableStateOf<List<SelectorAppItem>>(emptyList()) }
+    var moreAppsList by remember { mutableStateOf<List<SelectorAppItem>>(emptyList()) }
 
-    suspend fun refreshPrivilege() {
-        val prefs = context.getSharedPreferences("FpsPrefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("fps_boost", false)) {
-            prefs.edit().putBoolean("fps_boost", false).apply()
+    var selectedTab by remember { mutableStateOf(0) } // 0 = Games, 1 = More Apps
+    var searchQuery by remember { mutableStateOf("") }
+    var isBusy by remember { mutableStateOf(false) }
+    var globalCardExpanded by remember { mutableStateOf(true) }
+    var lastGlobalResult by remember { mutableStateOf<ThermalActionResult?>(null) }
+    var lastGameResult by remember { mutableStateOf<ThermalActionResult?>(null) }
+
+    val coordinatorRecords by ThermalPolicyCoordinator.records.collectAsState()
+    val activeGameCount = remember(coordinatorRecords) {
+        coordinatorRecords.values.count {
+            it.ownerFeature == ThermalOwnerFeature.PER_GAME_MODE &&
+                it.status == ThermalRecordStatus.ACTIVE
         }
-        privilegeStatus = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+    }
+
+    suspend fun reloadAllState() {
+        val loaded = withContext(Dispatchers.IO) {
+            AppIconCache.init(context)
+            ThermalPolicyCoordinator.refreshInMemory(context)
+            val prefs = context.getSharedPreferences("FpsPrefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("fps_boost", false)) {
+                prefs.edit().putBoolean("fps_boost", false).apply()
+            }
+            val priv = ShellExecutor.getPrivilegeStatus(context, forceRefreshRoot = true)
+            val global = ThermalPolicyEngine.inspectGlobalOemState(context)
+            val selector = ThermalPolicyEngine.getSelectorApps(context)
+            Triple(priv, global, selector)
+        }
+        privilegeStatus = loaded.first
+        globalInfo = loaded.second
+        gamesList = loaded.third.first
+        moreAppsList = loaded.third.second
     }
 
     LaunchedEffect(Unit) {
-        refreshPrivilege()
+        reloadAllState()
+    }
+
+    val displayedItems = remember(selectedTab, gamesList, moreAppsList, searchQuery) {
+        val base = if (selectedTab == 0) gamesList else moreAppsList
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            base
+        } else {
+            base.filter {
+                it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+            }
+        }
+    }
+
+    fun handlePermissionPromptIfNeeded() {
+        if (privilegeStatus == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
+            try {
+                if (ShellExecutor.isShizukuBinderAlive()) {
+                    Shizuku.requestPermission(1)
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     Column(
@@ -62,16 +132,17 @@ fun FpsBoostScreen(onBack: () -> Unit) {
             .fillMaxSize()
             .background(palette.background)
             .systemBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp)
+            .padding(horizontal = 16.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "< BACK",
+                text = "< Back",
                 color = palette.accentCyan,
                 fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
@@ -79,89 +150,513 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                 modifier = Modifier.clickable { onBack() }
             )
             Text(
-                text = "FPS BOOST",
+                text = "Thermal & Game Control",
                 color = palette.accentGreen,
                 fontFamily = palette.fontFamily,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
-
-        val statusLabel = when (privilegeStatus) {
-            PrivilegeStatus.ROOT_ACTIVE -> "ACTIVE PRIVILEGE: ROOT (READY)"
-            PrivilegeStatus.SHIZUKU_CONNECTED -> "ACTIVE PRIVILEGE: SHIZUKU (READY)"
-            PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "SHIZUKU PERMISSION REQUIRED"
-            PrivilegeStatus.UNAVAILABLE -> "NO ROOT OR SHIZUKU DETECTED"
+        val privText = when (privilegeStatus) {
+            PrivilegeStatus.ROOT_ACTIVE -> "Privilege: Root Active"
+            PrivilegeStatus.SHIZUKU_CONNECTED -> "Privilege: Shizuku Connected"
+            PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "Privilege: Grant Shizuku Permission"
+            PrivilegeStatus.UNAVAILABLE -> "Privilege: Unavailable (Root/Shizuku required)"
         }
-        val statusColor = when (privilegeStatus) {
+        val privColor = when (privilegeStatus) {
             PrivilegeStatus.ROOT_ACTIVE, PrivilegeStatus.SHIZUKU_CONNECTED -> palette.accentGreen
             PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> palette.accentCyan
             PrivilegeStatus.UNAVAILABLE -> palette.accentRed
         }
 
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(palette.surface, RoundedCornerShape(palette.cardCorner))
-                .border(1.dp, statusColor.copy(alpha = 0.5f), RoundedCornerShape(palette.cardCorner))
-                .padding(16.dp)
+                .background(palette.surfaceAlt, RoundedCornerShape(palette.cardCorner))
+                .border(1.dp, privColor.copy(alpha = 0.45f), RoundedCornerShape(palette.cardCorner))
+                .clickable {
+                    scope.launch {
+                        reloadAllState()
+                        handlePermissionPromptIfNeeded()
+                    }
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = statusLabel,
-                color = statusColor,
+                text = privText,
+                color = privColor,
                 fontFamily = palette.fontFamily,
-                fontSize = 13.sp,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (privilegeStatus == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) "Grant" else "Refresh",
+                color = palette.accentCyan,
+                fontFamily = palette.fontFamily,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Bold
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Legacy 'thermal_throttling_enabled' placebo command has been disabled in Phase 1 to prevent false status reporting.",
-                color = palette.accentRed,
-                fontFamily = palette.fontFamily,
-                fontSize = 11.sp
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Verified OEM Software Freeze (Global Mode) and Per-Game Mode (cmd game) will arrive in upcoming Phase 2A steps.",
-                color = palette.textSecondary,
-                fontFamily = palette.fontFamily,
-                fontSize = 11.sp
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = {
-                    scope.launch {
-                        refreshPrivilege()
-                        if (privilegeStatus == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
-                            try {
-                                if (ShellExecutor.isShizukuBinderAlive()) {
-                                    Shizuku.requestPermission(1)
-                                }
-                            } catch (_: Throwable) {
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Section 1: Global OEM Freeze Card (Collapsible for small screens)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = palette.surface),
+            shape = RoundedCornerShape(palette.cardCorner),
+            border = BorderStroke(1.dp, palette.borderSubtle)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { globalCardExpanded = !globalCardExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Global OEM Freeze",
+                        color = palette.accentOrange,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (globalCardExpanded) "Hide" else "Show",
+                        color = palette.accentCyan,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (globalCardExpanded) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val info = globalInfo
+                    if (info == null) {
+                        Text(
+                            text = "Detecting device brand & OEM service...",
+                            color = palette.textSecondary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        Text(
+                            text = "Detected: ${info.brandTitle} | Target: ${info.targetPackage ?: "None"}",
+                            color = palette.textPrimary,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        val currentStateLabel = when {
+                            !info.isSupported -> "State: Unsupported (${info.unsupportedReason})"
+                            info.isCurrentlySuspended && info.isOwnedByApp -> "State: ON (Suspended by App)"
+                            info.isCurrentlySuspended -> "State: Suspended Externally (Preserved)"
+                            else -> "State: OFF (Active)"
+                        }
+                        val stateColor = when {
+                            !info.isSupported -> palette.accentRed
+                            info.isCurrentlySuspended && info.isOwnedByApp -> palette.accentGreen
+                            info.isCurrentlySuspended -> palette.accentOrange
+                            else -> palette.textSecondary
+                        }
+                        Text(
+                            text = currentStateLabel,
+                            color = stateColor,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        lastGlobalResult?.let { res ->
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val resColor = if (res.outcome == ThermalOutcome.SUCCESSFUL) {
+                                palette.accentGreen
+                            } else {
+                                palette.accentRed
                             }
-                        } else {
-                            LogManager.addLog("> Privilege check: $statusLabel")
+                            Text(
+                                text = "${res.outcome.label}: ${res.message}",
+                                color = resColor,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 11.sp
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                enabled = !isBusy && info.isSupported && !info.isCurrentlySuspended,
+                                onClick = {
+                                    isBusy = true
+                                    scope.launch {
+                                        val res = ThermalPolicyEngine.enableGlobalOemFreeze(context)
+                                        lastGlobalResult = res
+                                        if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
+                                            handlePermissionPromptIfNeeded()
+                                        }
+                                        reloadAllState()
+                                        isBusy = false
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen),
+                                shape = RoundedCornerShape(palette.cardCorner),
+                                modifier = Modifier.weight(1f).heightIn(min = 38.dp)
+                            ) {
+                                Text(
+                                    text = "Turn ON",
+                                    color = palette.onAccentGreen,
+                                    fontFamily = palette.fontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            Button(
+                                enabled = !isBusy && info.isSupported && info.isOwnedByApp,
+                                onClick = {
+                                    isBusy = true
+                                    scope.launch {
+                                        val res = ThermalPolicyEngine.disableGlobalOemFreeze(context)
+                                        lastGlobalResult = res
+                                        if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
+                                            handlePermissionPromptIfNeeded()
+                                        }
+                                        reloadAllState()
+                                        isBusy = false
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accentRed),
+                                shape = RoundedCornerShape(palette.cardCorner),
+                                modifier = Modifier.weight(1f).heightIn(min = 38.dp)
+                            ) {
+                                Text(
+                                    text = "Turn OFF",
+                                    color = palette.onAccentRed,
+                                    fontFamily = palette.fontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
                         }
                     }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan),
-                shape = RoundedCornerShape(palette.cardCorner),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Section 2: Per-Game Mode Selector (Games | More Apps)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val gamesSelected = selectedTab == 0
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(
+                        if (gamesSelected) palette.accentCyan else palette.surface,
+                        RoundedCornerShape(palette.cardCorner)
+                    )
+                    .border(
+                        1.dp,
+                        if (gamesSelected) palette.accentCyan else palette.borderSubtle,
+                        RoundedCornerShape(palette.cardCorner)
+                    )
+                    .clickable { selectedTab = 0 }
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (privilegeStatus == PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED) {
-                        "GRANT SHIZUKU PERMISSION"
-                    } else {
-                        "RE-CHECK ROOT / SHIZUKU"
-                    },
-                    color = palette.onAccentCyan,
+                    text = "Games (${gamesList.size})",
+                    color = if (gamesSelected) palette.onAccentCyan else palette.textPrimary,
                     fontFamily = palette.fontFamily,
-                    fontWeight = FontWeight.Bold,
                     fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            val moreSelected = selectedTab == 1
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(
+                        if (moreSelected) palette.accentCyan else palette.surface,
+                        RoundedCornerShape(palette.cardCorner)
+                    )
+                    .border(
+                        1.dp,
+                        if (moreSelected) palette.accentCyan else palette.borderSubtle,
+                        RoundedCornerShape(palette.cardCorner)
+                    )
+                    .clickable { selectedTab = 1 }
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "More Apps (${moreAppsList.size})",
+                    color = if (moreSelected) palette.onAccentCyan else palette.textPrimary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (activeGameCount > 0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                enabled = !isBusy,
+                onClick = {
+                    isBusy = true
+                    scope.launch {
+                        val res = ThermalPolicyEngine.restoreAllPerGame(context)
+                        lastGameResult = res
+                        reloadAllState()
+                        isBusy = false
+                    }
+                },
+                shape = RoundedCornerShape(palette.cardCorner),
+                border = BorderStroke(1.dp, palette.accentRed),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp)
+            ) {
+                Text(
+                    text = "Restore All Active Boosts ($activeGameCount)",
+                    color = palette.accentRed,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        lastGameResult?.let { res ->
+            Spacer(modifier = Modifier.height(6.dp))
+            val resColor = if (res.outcome == ThermalOutcome.SUCCESSFUL) {
+                palette.accentGreen
+            } else {
+                palette.accentRed
+            }
+            Text(
+                text = "${res.outcome.label}: ${res.message}",
+                color = resColor,
+                fontFamily = palette.fontFamily,
+                fontSize = 11.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            label = {
+                Text(
+                    text = "Search by app name or package...",
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 12.sp
+                )
+            },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = palette.accentCyan,
+                unfocusedBorderColor = palette.borderSubtle,
+                focusedTextColor = palette.textPrimary,
+                unfocusedTextColor = palette.textPrimary,
+                cursorColor = palette.accentCyan
+            ),
+            shape = RoundedCornerShape(palette.cardCorner),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+        )
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (displayedItems.isEmpty()) {
+                item(key = "empty_selector") {
+                    Text(
+                        text = if (selectedTab == 0) {
+                            "No installed CATEGORY_GAME apps detected."
+                        } else {
+                            "No other installed user apps found."
+                        },
+                        color = palette.textSecondary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                }
+            } else {
+                items(items = displayedItems, key = { it.packageName }) { item ->
+                    SelectorAppRow(
+                        item = item,
+                        isBusy = isBusy,
+                        onBoostClick = {
+                            isBusy = true
+                            scope.launch {
+                                val res = ThermalPolicyEngine.boostGame(context, item)
+                                lastGameResult = res
+                                if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
+                                    handlePermissionPromptIfNeeded()
+                                }
+                                Toast.makeText(context, "${res.outcome.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+                                reloadAllState()
+                                isBusy = false
+                            }
+                        },
+                        onRestoreClick = {
+                            isBusy = true
+                            scope.launch {
+                                val res = ThermalPolicyEngine.restoreGame(context, item.packageName)
+                                lastGameResult = res
+                                if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
+                                    handlePermissionPromptIfNeeded()
+                                }
+                                Toast.makeText(context, "${res.outcome.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+                                reloadAllState()
+                                isBusy = false
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun SelectorAppRow(
+    item: SelectorAppItem,
+    isBusy: Boolean,
+    onBoostClick: () -> Unit,
+    onRestoreClick: () -> Unit
+) {
+    val palette = LocalAppPalette.current
+    val icon = rememberCachedAppIcon(item.packageName)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+            .border(
+                1.dp,
+                if (item.isBoostedByApp) palette.accentGreen else palette.borderSubtle,
+                RoundedCornerShape(palette.cardCorner)
+            )
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(34.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.label,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = item.packageName,
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = if (item.isSupportedForBoost) item.currentModeLabel else item.unsupportedReason,
+                    color = when {
+                        item.isBoostedByApp -> palette.accentGreen
+                        !item.isSupportedForBoost -> palette.accentRed
+                        else -> palette.textSecondary
+                    },
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        if (!item.isSupportedForBoost) {
+            Text(
+                text = "Unsupported",
+                color = palette.accentRed,
+                fontFamily = palette.fontFamily,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .background(palette.surfaceAlt, RoundedCornerShape(6.dp))
+                    .border(1.dp, palette.accentRed.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+            )
+        } else if (item.isBoostedByApp) {
+            Button(
+                enabled = !isBusy,
+                onClick = onRestoreClick,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentRed),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.heightIn(min = 36.dp)
+            ) {
+                Text(
+                    text = "Restore",
+                    color = palette.onAccentRed,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
+                )
+            }
+        } else {
+            Button(
+                enabled = !isBusy,
+                onClick = onBoostClick,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.heightIn(min = 36.dp)
+            ) {
+                Text(
+                    text = "Boost",
+                    color = palette.onAccentGreen,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
                 )
             }
         }
