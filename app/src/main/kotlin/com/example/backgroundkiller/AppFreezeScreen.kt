@@ -56,7 +56,8 @@ import rikka.shizuku.Shizuku
 
 private data class FreezeAppItem(
     val packageName: String,
-    val label: String
+    val label: String,
+    val isSystemApp: Boolean
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -87,15 +88,13 @@ fun AppFreezeScreen(onBack: () -> Unit) {
         val loaded = withContext(Dispatchers.IO) {
             AppIconCache.init(context)
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
-            val pm = context.packageManager
-            val eligible = AppOperationService.getEligibleFreezeApps(context).map { app ->
-                val label = try {
-                    pm.getApplicationLabel(app).toString()
-                } catch (_: Throwable) {
-                    app.packageName
-                }
-                FreezeAppItem(packageName = app.packageName, label = label)
-            }.sortedBy { it.label.lowercase() }
+            val eligible = AppOperationService.getEligibleFreezeCandidates(context).map { candidate ->
+                FreezeAppItem(
+                    packageName = candidate.appInfo.packageName,
+                    label = candidate.label,
+                    isSystemApp = candidate.isSystemCatalogEntry
+                )
+            }
             val frozenMap = OperationJournal.getManagedFrozenMap(context)
             Pair(eligible, frozenMap.size)
         }
@@ -113,7 +112,6 @@ fun AppFreezeScreen(onBack: () -> Unit) {
         }
     }
 
-    // Partition filtered list cleanly into KEEP RUNNING (top) and OTHER APPS (bottom)
     val partitionedApps = remember(allApps, whitelist, searchQuery) {
         val q = searchQuery.trim().lowercase()
         val filtered = if (q.isEmpty()) {
@@ -326,7 +324,7 @@ fun AppFreezeScreen(onBack: () -> Unit) {
                 onValueChange = { searchQuery = it },
                 label = {
                     Text(
-                        text = "Search apps...",
+                        text = "Search by app name or package...",
                         color = palette.textSecondary,
                         fontFamily = palette.fontFamily,
                         fontSize = 12.sp
@@ -500,14 +498,44 @@ private fun FreezeAppRow(
                 modifier = Modifier.size(32.dp)
             )
             Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = item.label,
-                color = palette.textPrimary,
-                fontFamily = palette.fontFamily,
-                fontSize = 13.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = item.label,
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (item.isSystemApp) {
+                        Text(
+                            text = "SYSTEM",
+                            color = palette.accentOrange,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .background(palette.surfaceAlt, RoundedCornerShape(4.dp))
+                                .border(1.dp, palette.accentOrange.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = item.packageName,
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         Spacer(modifier = Modifier.width(8.dp))
         Switch(
