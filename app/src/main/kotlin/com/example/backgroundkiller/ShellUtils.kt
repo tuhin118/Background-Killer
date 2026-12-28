@@ -85,6 +85,7 @@ object ProtectedPackages {
     private val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
     private val staticCriticalAndBlocklist = setOf(
+        // Core Android, Shizuku & Hard Blocklist
         "android",
         "moe.shizuku.privileged.api",
         "com.android.systemui",
@@ -92,22 +93,77 @@ object ProtectedPackages {
         "com.android.phone",
         "com.android.server.telecom",
         "com.android.networkstack",
+        "com.android.networkstack.inprocess",
+        "com.google.android.networkstack",
+        "com.android.tethering",
+        "com.google.android.networkstack.tethering",
         "com.android.providers.telephony",
+        "com.android.mms.service",
+        "com.android.stk",
+        "com.sec.imsservice",
+        "com.google.android.ims",
+        "org.codeaurora.ims",
+        "com.android.carrierconfig",
         "com.android.cellbroadcastreceiver",
         "com.google.android.cellbroadcastreceiver",
         "com.android.emergency",
+        "com.google.android.apps.safetyhub",
         "com.android.packageinstaller",
         "com.google.android.packageinstaller",
         "com.android.permissioncontroller",
         "com.google.android.permissioncontroller",
+        // Hard-blocked OEM thermal/power packages
         "com.oplus.games",
         "com.miui.powerkeeper",
         "com.sec.android.sdhms",
-        "com.vivo.pem"
+        "com.vivo.pem",
+        // Core System Providers (distinct from user-controlled com.android.providers.downloads.ui)
+        "com.android.providers.downloads",
+        "com.android.documentsui",
+        "com.google.android.documentsui",
+        "com.android.providers.media",
+        "com.android.providers.media.module",
+        "com.google.android.providers.media.module",
+        "com.android.providers.settings",
+        "com.android.providers.contacts",
+        "com.android.providers.calendar",
+        "com.android.webview",
+        "com.google.android.webview",
+        // OEM Critical System Packages
+        "com.miui.securitycenter",
+        "com.miui.securityadd",
+        "com.miui.guardprovider",
+        "com.samsung.android.lool",
+        "com.oplus.phonemanager",
+        "com.oplus.battery",
+        "com.iqoo.secure",
+        "com.vivo.abe",
+        "com.vivo.upslide",
+        "com.huawei.lbs",
+        "com.huawei.android.internal.app",
+        "com.motorola.motodisplay",
+        "com.motorola.systemserver",
+        // Phase 2A.5 Reserved Gaming Packages (never ordinary Freeze/Disable candidates)
+        "com.xiaomi.joyose",
+        "com.samsung.android.game.gos",
+        "com.vivo.gamecube"
     )
 
     fun isValidPackageName(packageName: String): Boolean {
         return packageName.length <= 255 && pkgRegex.matches(packageName)
+    }
+
+    // Substring/alias hard guard so OEM variants of critical blocklist entries cannot slip through catalog matching
+    fun isHardBlockedAlias(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        return lower.contains(".systemui") ||
+            lower.contains("powerkeeper") ||
+            lower.endsWith(".sdhms") ||
+            lower.contains(".sdhms.") ||
+            lower.contains("oplus.games") ||
+            lower == "com.vivo.pem" ||
+            lower.contains(".networkstack") ||
+            lower.contains("cellbroadcast")
     }
 
     fun getProtectedPackages(context: Context): Set<String> {
@@ -116,6 +172,7 @@ object ProtectedPackages {
 
         val pm = context.packageManager
 
+        // Protect all HOME launcher packages
         try {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolvedHome = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
@@ -138,6 +195,7 @@ object ProtectedPackages {
             }
         }
 
+        // Protect default and enabled IME (keyboard) packages
         try {
             val defaultIme = Settings.Secure.getString(
                 context.contentResolver,
@@ -164,9 +222,30 @@ object ProtectedPackages {
         return protected
     }
 
-    fun isProtected(context: Context, packageName: String): Boolean {
+    fun isPersistentPackage(context: Context, packageName: String, appInfo: ApplicationInfo? = null): Boolean {
+        val info = appInfo ?: try {
+            context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_DISABLED_COMPONENTS)
+        } catch (_: Throwable) {
+            null
+        }
+        return info != null && (info.flags and ApplicationInfo.FLAG_PERSISTENT) != 0
+    }
+
+    // Blocks new Freeze, Disable, or Force-Stop operations; never used to block existing Restore operations
+    fun isProtectedForNewOperation(
+        context: Context,
+        packageName: String,
+        appInfo: ApplicationInfo? = null
+    ): Boolean {
         if (!isValidPackageName(packageName)) return true
-        return getProtectedPackages(context).contains(packageName)
+        if (isHardBlockedAlias(packageName)) return true
+        if (getProtectedPackages(context).contains(packageName)) return true
+        if (isPersistentPackage(context, packageName, appInfo)) return true
+        return false
+    }
+
+    fun isProtected(context: Context, packageName: String): Boolean {
+        return isProtectedForNewOperation(context, packageName)
     }
 }
 
@@ -233,7 +312,6 @@ object ShellExecutor {
         }
     }
 
-    // Derived via AOSP PER_USER_RANGE (uid / 100000), matching PackageManager context user without @SystemApi
     fun getCurrentAndroidUserId(): Int {
         val uid = AndroidProcess.myUid()
         return (uid / PER_USER_RANGE).coerceAtLeast(0)
@@ -780,8 +858,8 @@ object ShellExecutor {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
             return VerifiedOpResult(false, blockedByPolicy = true, message = "Invalid package name: $packageName")
         }
-        if (ProtectedPackages.isProtected(context, packageName)) {
-            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected package: $packageName")
+        if (ProtectedPackages.isProtectedForNewOperation(context, packageName)) {
+            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected/persistent package: $packageName")
         }
 
         val before = readPackageState(context, packageName)
@@ -846,8 +924,8 @@ object ShellExecutor {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
             return VerifiedOpResult(false, blockedByPolicy = true, message = "Invalid package name: $packageName")
         }
-        if (ProtectedPackages.isProtected(context, packageName)) {
-            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected package: $packageName")
+        if (ProtectedPackages.isProtectedForNewOperation(context, packageName)) {
+            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected/persistent package: $packageName")
         }
 
         val before = readPackageState(context, packageName)
@@ -914,6 +992,7 @@ object ShellExecutor {
         }
     }
 
+    // Restore never checks isProtectedForNewOperation / FLAG_PERSISTENT so existing journaled restores always proceed
     suspend fun restoreSuspendedPackage(
         context: Context,
         packageName: String,
@@ -998,7 +1077,6 @@ object ShellExecutor {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
             return VerifiedOpResult(false, blockedByPolicy = true, message = "Invalid package name: $packageName")
         }
-        // Never re-enable packages that were already disabled before app management
         if (originalEnabledSetting != PackageManager.COMPONENT_ENABLED_STATE_DEFAULT &&
             originalEnabledSetting != PackageManager.COMPONENT_ENABLED_STATE_ENABLED
         ) {
@@ -1042,7 +1120,6 @@ object ShellExecutor {
         }
 
         val userIdStr = getCurrentAndroidUserId().toString()
-        // Strict exact restoration: 0 -> pm default-state ONLY; 1 -> pm enable ONLY
         val res = if (originalEnabledSetting == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
             executeCommand(context, listOf("pm", "default-state", "--user", userIdStr, packageName))
         } else {
@@ -1082,8 +1159,8 @@ object ShellExecutor {
         if (!ProtectedPackages.isValidPackageName(packageName)) {
             return VerifiedOpResult(false, blockedByPolicy = true, message = "Invalid package name: $packageName")
         }
-        if (ProtectedPackages.isProtected(context, packageName)) {
-            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected package: $packageName")
+        if (ProtectedPackages.isProtectedForNewOperation(context, packageName)) {
+            return VerifiedOpResult(false, blockedByPolicy = true, message = "Blocked protected/persistent package: $packageName")
         }
 
         val res = executeCommand(context, listOf("am", "force-stop", packageName))
@@ -1130,7 +1207,10 @@ object ShellExecutor {
         if (psRes.isExitSuccess && psRes.stdout.isNotBlank()) {
             psRes.stdout.lineSequence().forEach { rawLine ->
                 val procName = rawLine.trim().substringBefore(':')
-                if (thirdParty.contains(procName) && !protected.contains(procName)) {
+                if (thirdParty.contains(procName) &&
+                    !protected.contains(procName) &&
+                    !ProtectedPackages.isHardBlockedAlias(procName)
+                ) {
                     runningCandidates.add(procName)
                 }
             }
@@ -1142,7 +1222,10 @@ object ShellExecutor {
         if (dumpsysRes.isExitSuccess && dumpsysRes.stdout.isNotBlank()) {
             procRegex.findAll(dumpsysRes.stdout).forEach { match ->
                 val pkg = match.groupValues[1]
-                if (thirdParty.contains(pkg) && !protected.contains(pkg)) {
+                if (thirdParty.contains(pkg) &&
+                    !protected.contains(pkg) &&
+                    !ProtectedPackages.isHardBlockedAlias(pkg)
+                ) {
                     runningCandidates.add(pkg)
                 }
             }
