@@ -22,6 +22,7 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
     private val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
     private val userIdRegex = Regex("^[0-9]{1,5}$")
     private val allowedPmOps = setOf("suspend", "unsuspend", "disable-user", "default-state", "enable")
+    private val allowedGameModes = setOf("standard", "performance", "battery")
 
     @Keep
     override fun destroy() {
@@ -113,7 +114,47 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
                     "Disallowed 'pm' command template"
                 }
             }
+            "cmd" -> validateCmdGameTemplate(args)
             else -> "Disallowed binary: ${args[0]}"
+        }
+    }
+
+    private fun validateCmdGameTemplate(args: List<String>): String? {
+        if (args.size < 4 || args[1] != "game") return "Disallowed 'cmd' template"
+        return when (args[2]) {
+            "list-modes", "list-configs" -> {
+                if (args.size == 4 && isValidPackage(args[3])) null
+                else "Disallowed 'cmd game ${args[2]}' template"
+            }
+            "mode" -> {
+                val validNoUser = args.size == 5 &&
+                    allowedGameModes.contains(args[3]) &&
+                    isValidPackage(args[4])
+                val validWithUser = args.size == 7 &&
+                    allowedGameModes.contains(args[3]) &&
+                    args[4] == "--user" &&
+                    userIdRegex.matches(args[5]) &&
+                    isValidPackage(args[6])
+                if (validNoUser || validWithUser) null else "Disallowed 'cmd game mode' template"
+            }
+            "set" -> {
+                val validWithUser = args.size == 8 &&
+                    args[3] == "--mode" &&
+                    allowedGameModes.contains(args[4]) &&
+                    args[5] == "--user" &&
+                    userIdRegex.matches(args[6]) &&
+                    isValidPackage(args[7])
+                if (validWithUser) null else "Disallowed 'cmd game set' template"
+            }
+            "reset" -> {
+                val validNoUser = args.size == 4 && isValidPackage(args[3])
+                val validWithUser = args.size == 6 &&
+                    args[3] == "--user" &&
+                    userIdRegex.matches(args[4]) &&
+                    isValidPackage(args[5])
+                if (validNoUser || validWithUser) null else "Disallowed 'cmd game reset' template"
+            }
+            else -> "Disallowed 'cmd game' subcommand"
         }
     }
 
