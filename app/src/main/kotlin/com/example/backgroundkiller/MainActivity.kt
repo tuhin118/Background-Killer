@@ -159,6 +159,7 @@ fun MainApp(shizukuEventTick: Int) {
         val startupCheck = withContext(Dispatchers.IO) {
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
             OperationJournal.markInterruptedIfNotRunning(context, AppOperationService.isServiceRunning)
+            ThermalPolicyCoordinator.reconcileOnStartup(context)
             val warning = OperationJournal.consumeCorruptionWarning()
             val pending = if (OperationJournal.hasPendingRecovery(context)) {
                 OperationJournal.getActiveJob(context)
