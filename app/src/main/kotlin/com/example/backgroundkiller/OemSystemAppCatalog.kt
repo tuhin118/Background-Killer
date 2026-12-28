@@ -8,9 +8,9 @@ data class SystemAppCatalogEntry(
 
 object OemSystemAppCatalog {
 
-    const val APPROVED_COUNT = 94
+    const val APPROVED_COUNT = 95
 
-    // Exactly 94 approved unique case-sensitive OEM system app package IDs.
+    // Exactly 95 approved unique case-sensitive OEM system app package IDs.
     // Excludes Hard Blocklist, Core System Providers, unverified aliases, and Phase 2A.5 reserved packages.
     val entries: List<SystemAppCatalogEntry> = listOf(
         // Xiaomi / Shared AOSP (17)
@@ -113,7 +113,7 @@ object OemSystemAppCatalog {
         SystemAppCatalogEntry("com.sonyericsson.music", "Sony", "Music"),
         SystemAppCatalogEntry("com.sonymobile.xperiaweather", "Sony", "Weather"),
 
-        // Google (10)
+        // Google (11)
         SystemAppCatalogEntry("com.google.android.apps.photos", "Google", "Google Photos"),
         SystemAppCatalogEntry("com.google.android.apps.photosgo", "Google", "Gallery Go"),
         SystemAppCatalogEntry("com.google.android.deskclock", "Google", "Clock"),
@@ -121,6 +121,7 @@ object OemSystemAppCatalog {
         SystemAppCatalogEntry("com.google.android.calculator", "Google", "Calculator"),
         SystemAppCatalogEntry("com.google.android.calendar", "Google", "Google Calendar"),
         SystemAppCatalogEntry("com.google.android.apps.recorder", "Google", "Recorder"),
+        SystemAppCatalogEntry("com.google.android.apps.weather", "Google", "Pixel Weather"),
         SystemAppCatalogEntry("com.google.android.apps.youtube.music", "Google", "YouTube Music"),
         SystemAppCatalogEntry("com.google.android.apps.docs", "Google", "Google Drive"),
         SystemAppCatalogEntry("com.google.android.apps.maps", "Google", "Google Maps")
