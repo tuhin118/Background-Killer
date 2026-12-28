@@ -91,7 +91,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
             val pm = context.packageManager
             val eligible = AppOperationService.getEligibleDisableApps(context).map { app ->
                 val label = try {
-                    pm.getApplicationLabel(app).toString()
+                    pm.getApplicationLabel(app).toString().trim().ifEmpty { app.packageName }
                 } catch (_: Throwable) {
                     app.packageName
                 }
@@ -100,7 +100,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     label = label,
                     isCurrentlyDisabled = !app.enabled
                 )
-            }.sortedBy { it.label.lowercase() }
+            }
             val disabledMap = OperationJournal.getManagedDisabledMap(context)
             Pair(eligible, disabledMap.size)
         }
@@ -118,7 +118,6 @@ fun AppDisableScreen(onBack: () -> Unit) {
         }
     }
 
-    // Partition filtered list cleanly into SELECTED TO DISABLE (top) and OTHER APPS (bottom)
     val partitionedApps = remember(allApps, blacklist, searchQuery) {
         val q = searchQuery.trim().lowercase()
         val filtered = if (q.isEmpty()) {
@@ -331,7 +330,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 onValueChange = { searchQuery = it },
                 label = {
                     Text(
-                        text = "Search apps...",
+                        text = "Search by app name or package...",
                         color = palette.textSecondary,
                         fontFamily = palette.fontFamily,
                         fontSize = 12.sp
@@ -511,23 +510,38 @@ private fun DisableAppRow(
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = item.label,
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (item.isCurrentlyDisabled) {
+                        Text(
+                            text = "DISABLED",
+                            color = palette.accentRed,
+                            fontFamily = palette.fontFamily,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = item.label,
-                    color = palette.textPrimary,
+                    text = item.packageName,
+                    color = palette.textSecondary,
                     fontFamily = palette.fontFamily,
-                    fontSize = 13.sp,
-                    maxLines = 2,
+                    fontSize = 10.sp,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (item.isCurrentlyDisabled) {
-                    Text(
-                        text = "DISABLED",
-                        color = palette.accentRed,
-                        fontFamily = palette.fontFamily,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
             }
         }
         Spacer(modifier = Modifier.width(8.dp))
