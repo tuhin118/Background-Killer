@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+
+    <!-- Outer ice crystal shield halo -->
+    <path
+        android:fillColor="#1F00E5FF"
+        android:strokeColor="#9900E5FF"
+        android:strokeWidth="1.2"
+        android:pathData="M24,2.5 L42,12.5 L42,35.5 L24,45.5 L6,35.5 L6,12.5 Z" />
+
+    <!-- Android mascot left and right antennae -->
+    <path
+        android:strokeColor="#22C55E"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M18,12 L15.5,7.5" />
+    <path
+        android:strokeColor="#22C55E"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M30,12 L32.5,7.5" />
+
+    <!-- Android mascot head dome -->
+    <path
+        android:fillColor="#34D399"
+        android:strokeColor="#0F766E"
+        android:strokeWidth="0.9"
+        android:pathData="M15,19 C15,13.5 19,10.5 24,10.5 C29,10.5 33,13.5 33,19 Z" />
+
+    <!-- Android mascot eyes -->
+    <path
+        android:fillColor="#06131F"
+        android:pathData="M19.8,15.3 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0" />
+    <path
+        android:fillColor="#06131F"
+        android:pathData="M28.2,15.3 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0" />
+
+    <!-- Android mascot torso -->
+    <path
+        android:fillColor="#10B981"
+        android:strokeColor="#0F766E"
+        android:strokeWidth="0.9"
+        android:pathData="M15,20.5 L33,20.5 L33,31.5 C33,33 31.8,34 30.3,34 L17.7,34 C16.2,34 15,33 15,31.5 Z" />
+
+    <!-- Android mascot arms -->
+    <path
+        android:fillColor="#34D399"
+        android:strokeColor="#0F766E"
+        android:strokeWidth="0.8"
+        android:pathData="M11.5,20.5 C10.4,20.5 9.6,21.4 9.6,22.5 L9.6,29.5 C9.6,30.6 10.4,31.5 11.5,31.5 C12.6,31.5 13.4,30.6 13.4,29.5 L13.4,22.5 C13.4,21.4 12.6,20.5 11.5,20.5 Z" />
+    <path
+        android:fillColor="#34D399"
+        android:strokeColor="#0F766E"
+        android:strokeWidth="0.8"
+        android:pathData="M36.5,20.5 C35.4,20.5 34.6,21.4 34.6,22.5 L34.6,29.5 C34.6,30.6 35.4,31.5 36.5,31.5 C37.6,31.5 38.4,30.6 38.4,29.5 L38.4,22.5 C38.4,21.4 37.6,20.5 36.5,20.5 Z" />
+
+    <!-- Android mascot legs -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M18.5,34 L21.8,34 L21.8,38.5 C21.8,39.4 21.1,40 20.15,40 C19.2,40 18.5,39.4 18.5,38.5 Z" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M26.2,34 L29.5,34 L29.5,38.5 C29.5,39.4 28.8,40 27.85,40 C26.9,40 26.2,39.4 26.2,38.5 Z" />
+
+    <!-- Translucent frost sheet & frozen ice shards encasing lower body & shoulders -->
+    <path
+        android:fillColor="#66B2EBF2"
+        android:strokeColor="#CC67E8F9"
+        android:strokeWidth="0.9"
+        android:pathData="M13,28 L17.5,24.5 L22,28.5 L25.5,24 L30,28 L35,25.5 L37,33 L32,39.5 L24,42.5 L16,39.5 L11,33 Z" />
+
+    <!-- Left and right crystalline ice spikes -->
+    <path
+        android:fillColor="#88E0F7FA"
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="0.8"
+        android:pathData="M8.5,28 L13.5,23.5 L13,31.5 Z" />
+    <path
+        android:fillColor="#88E0F7FA"
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="0.8"
+        android:pathData="M39.5,28 L34.5,23.5 L35,31.5 Z" />
+
+    <!-- Top frost crown facets -->
+    <path
+        android:fillColor="#77CFFAFE"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="0.8"
+        android:pathData="M20,10.5 L24,5.5 L28,10.5 L24,13 Z" />
+
+    <!-- Crisp frost highlight lines -->
+    <path
+        android:strokeColor="#E0F7FA"
+        android:strokeWidth="1.0"
+        android:strokeLineCap="round"
+        android:pathData="M17,33.5 L21.5,31 M26.5,31 L31,34 M24,27 L24,38" />
+
+</vector>
