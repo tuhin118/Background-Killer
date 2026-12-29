@@ -56,7 +56,12 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
             if (validationError != null) {
                 return buildJsonResult(-1, "", validationError, false)
             }
-            runProcess(args, 10_000L)
+            val timeoutMs = if (args[0] == "dumpsys" && args.size >= 2 && args[1] == "SurfaceFlinger") {
+                3_500L
+            } else {
+                10_000L
+            }
+            runProcess(args, timeoutMs)
         } catch (t: Throwable) {
             buildJsonResult(-1, "", t.message ?: "Execution exception", false)
         }
@@ -82,6 +87,17 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
 
     private fun validateCommandTemplate(args: List<String>): String? {
         if (args.isEmpty()) return "Empty command"
+        for (token in args) {
+            if (token.isEmpty()) return "Empty argument token"
+            for (ch in token) {
+                if (ch.isWhitespace() || ch == ';' || ch == '|' || ch == '&' ||
+                    ch == '$' || ch == '`' || ch == '>' || ch == '<' ||
+                    ch == '\'' || ch == '"' || ch == '\\'
+                ) {
+                    return "Disallowed character in command token"
+                }
+            }
+        }
         return when (args[0]) {
             "id" -> {
                 if (args.size == 1) null else "Invalid 'id' command arguments"
@@ -90,7 +106,10 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
                 if (args == listOf("ps", "-A", "-o", "NAME")) null else "Disallowed 'ps' template"
             }
             "dumpsys" -> {
-                if (args == listOf("dumpsys", "activity", "processes")) null else "Disallowed 'dumpsys' template"
+                val allowedActivity = args == listOf("dumpsys", "activity", "processes")
+                val allowedSurfaceFlinger = args == listOf("dumpsys", "SurfaceFlinger", "--timestats") ||
+                    args == listOf("dumpsys", "SurfaceFlinger", "--timestats", "-dump")
+                if (allowedActivity || allowedSurfaceFlinger) null else "Disallowed 'dumpsys' template"
             }
             "pidof" -> {
                 if (args.size == 2 && isValidPackage(args[1])) null else "Invalid 'pidof' package"
@@ -172,7 +191,7 @@ class ShizukuShellService() : IShizukuShellService.Stub() {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
-                            if (stdoutBuilder.length < 16_384) {
+                            if (stdoutBuilder.length < 32_768) {
                                 if (stdoutBuilder.isNotEmpty()) stdoutBuilder.append('\n')
                                 stdoutBuilder.append(line)
                             }
