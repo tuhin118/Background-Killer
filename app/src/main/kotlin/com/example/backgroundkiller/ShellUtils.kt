@@ -84,7 +84,6 @@ object ProtectedPackages {
 
     private val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
-    // Exact 3 OEM thermal/game packages allowed ONLY in Phase 2A.5 Global Mode
     val reservedGlobalOemPackages = setOf(
         "com.xiaomi.joyose",
         "com.samsung.android.game.gos",
@@ -118,12 +117,10 @@ object ProtectedPackages {
         "com.google.android.packageinstaller",
         "com.android.permissioncontroller",
         "com.google.android.permissioncontroller",
-        // Hard-blocked OEM thermal/power packages (NEVER modified)
         "com.oplus.games",
         "com.miui.powerkeeper",
         "com.sec.android.sdhms",
         "com.vivo.pem",
-        // Core System Providers (distinct from user-controlled com.android.providers.downloads.ui)
         "com.android.providers.downloads",
         "com.android.documentsui",
         "com.google.android.documentsui",
@@ -135,7 +132,6 @@ object ProtectedPackages {
         "com.android.providers.calendar",
         "com.android.webview",
         "com.google.android.webview",
-        // OEM Critical System Packages
         "com.miui.securitycenter",
         "com.miui.securityadd",
         "com.miui.guardprovider",
@@ -149,7 +145,6 @@ object ProtectedPackages {
         "com.huawei.android.internal.app",
         "com.motorola.motodisplay",
         "com.motorola.systemserver",
-        // Phase 2A.5 Reserved Gaming Packages (blocked from ordinary Freeze/Disable)
         "com.xiaomi.joyose",
         "com.samsung.android.game.gos",
         "com.vivo.gamecube"
@@ -266,7 +261,11 @@ object ShellExecutor {
 
     private val privilegeMutex = Mutex()
     private val shizukuBindMutex = Mutex()
+    private val leaseLock = Any()
     private val listenersRegistered = AtomicBoolean(false)
+
+    private var activeOperationLeases: Int = 0
+    private var unbindRequestedWhenIdle: Boolean = false
 
     @Volatile
     private var cachedRootAvailable: Boolean? = null
@@ -313,6 +312,74 @@ object ShellExecutor {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    fun cancelPendingUnbind() {
+        synchronized(leaseLock) {
+            unbindRequestedWhenIdle = false
+        }
+    }
+
+    // Tracks actual in-flight operation lifecycle via explicit ref-count (not Mutex.isLocked).
+    // If MainActivity destroys mid-operation, unbind is deferred until the outermost lease finishes.
+    suspend fun <T> withOperationLease(context: Context, block: suspend () -> T): T {
+        val appCtx = context.applicationContext
+        synchronized(leaseLock) {
+            activeOperationLeases++
+            unbindRequestedWhenIdle = false
+        }
+        return try {
+            block()
+        } finally {
+            releaseOperationLease(appCtx)
+        }
+    }
+
+    private fun releaseOperationLease(appCtx: Context) {
+        val shouldUnbind = synchronized(leaseLock) {
+            if (activeOperationLeases > 0) {
+                activeOperationLeases--
+            }
+            val idle = activeOperationLeases == 0
+            val keepBound = isBackgroundServiceKeepingShizukuNeeded(appCtx)
+            if (keepBound) {
+                unbindRequestedWhenIdle = false
+                false
+            } else if (idle && unbindRequestedWhenIdle) {
+                unbindRequestedWhenIdle = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldUnbind) {
+            unbindShizukuService(appCtx)
+        }
+    }
+
+    fun requestUnbindWhenIdle(context: Context, forceKeepBound: Boolean) {
+        val appCtx = context.applicationContext
+        val shouldUnbindNow = synchronized(leaseLock) {
+            if (forceKeepBound || isBackgroundServiceKeepingShizukuNeeded(appCtx)) {
+                unbindRequestedWhenIdle = false
+                false
+            } else if (activeOperationLeases > 0) {
+                unbindRequestedWhenIdle = true
+                false
+            } else {
+                unbindRequestedWhenIdle = false
+                true
+            }
+        }
+        if (shouldUnbindNow) {
+            unbindShizukuService(appCtx)
+        }
+    }
+
+    private fun isBackgroundServiceKeepingShizukuNeeded(appCtx: Context): Boolean {
+        val killerRunning = appCtx.getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
+            .getBoolean("killer_running", false)
+        return killerRunning || AppOperationService.isServiceRunning
     }
 
     fun getCurrentAndroidUserId(): Int {
@@ -581,42 +648,44 @@ object ShellExecutor {
             return@withContext CommandResult(-1, "", validationError, false, CommandType.APP_API, cmdText)
         }
 
-        val provider = detectProvider(context)
+        withOperationLease(context) {
+            val provider = detectProvider(context)
 
-        when (provider) {
-            PrivilegeProvider.ROOT -> {
-                val rootResult = runLocalProcess(listOf("su", "-c", cmdText), CMD_TIMEOUT_MS, CommandType.ROOT, log = false)
+            when (provider) {
+                PrivilegeProvider.ROOT -> {
+                    val rootResult = runLocalProcess(listOf("su", "-c", cmdText), CMD_TIMEOUT_MS, CommandType.ROOT, log = false)
 
-                if (!rootResult.isExitSuccess && allowFallbackOnRootRevoked) {
-                    val stillRoot = probeRootBlocking()
-                    if (!stillRoot) {
-                        invalidateRootCache()
-                        if (isShizukuPermissionGranted()) {
-                            return@withContext executeViaShizuku(context, args, cmdText)
+                    if (!rootResult.isExitSuccess && allowFallbackOnRootRevoked) {
+                        val stillRoot = probeRootBlocking()
+                        if (!stillRoot) {
+                            invalidateRootCache()
+                            if (isShizukuPermissionGranted()) {
+                                return@withOperationLease executeViaShizuku(context, args, cmdText)
+                            }
                         }
                     }
+                    LogManager.logCommand(
+                        command = cmdText,
+                        success = rootResult.isExitSuccess,
+                        type = CommandType.ROOT,
+                        result = if (rootResult.isExitSuccess) rootResult.stdout.ifBlank { "Exit 0" } else rootResult.stderr.ifBlank { "Exit ${rootResult.exitCode}" }
+                    )
+                    rootResult
                 }
-                LogManager.logCommand(
-                    command = cmdText,
-                    success = rootResult.isExitSuccess,
-                    type = CommandType.ROOT,
-                    result = if (rootResult.isExitSuccess) rootResult.stdout.ifBlank { "Exit 0" } else rootResult.stderr.ifBlank { "Exit ${rootResult.exitCode}" }
-                )
-                return@withContext rootResult
-            }
 
-            PrivilegeProvider.SHIZUKU -> {
-                return@withContext executeViaShizuku(context, args, cmdText)
-            }
-
-            PrivilegeProvider.NONE -> {
-                val msg = if (isShizukuBinderAlive()) {
-                    "Shizuku permission not granted and Root unavailable"
-                } else {
-                    "Neither Root nor Shizuku is available"
+                PrivilegeProvider.SHIZUKU -> {
+                    executeViaShizuku(context, args, cmdText)
                 }
-                LogManager.logCommand(cmdText, false, CommandType.APP_API, msg)
-                return@withContext CommandResult(-1, "", msg, false, CommandType.APP_API, cmdText)
+
+                PrivilegeProvider.NONE -> {
+                    val msg = if (isShizukuBinderAlive()) {
+                        "Shizuku permission not granted and Root unavailable"
+                    } else {
+                        "Neither Root nor Shizuku is available"
+                    }
+                    LogManager.logCommand(cmdText, false, CommandType.APP_API, msg)
+                    CommandResult(-1, "", msg, false, CommandType.APP_API, cmdText)
+                }
             }
         }
     }
@@ -897,7 +966,6 @@ object ShellExecutor {
         }
     }
 
-    // Strictly scoped to the 3 approved Phase 2A.5 Global Mode OEM thermal packages
     suspend fun suspendReservedOemPackage(context: Context, packageName: String): VerifiedOpResult {
         if (!ProtectedPackages.reservedGlobalOemPackages.contains(packageName) ||
             ProtectedPackages.isHardBlockedAlias(packageName)
