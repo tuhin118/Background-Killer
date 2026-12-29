@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,17 +25,19 @@ object GameTelemetryReader {
 
     private const val MIN_REFRESH_INTERVAL_MS = 1_500L
     private const val MIN_VALID_FRAME_SAMPLES = 10
+    private const val MIN_SAMPLING_INTERVAL_MS = 500L
+    private const val MAX_SAMPLING_INTERVAL_MS = 15_000L
 
     private data class ParsedSurfaceFlingerLayer(
         val statsStartSec: Long?,
         val statsEndSec: Long?,
-        val totalFrames: Int,
-        val averageFps: Float
+        val totalFrames: Int
     )
 
     private data class LayerBaseline(
         val statsStartSec: Long,
-        val totalFrames: Int
+        val totalFrames: Int,
+        val observedElapsedMs: Long
     )
 
     private val readMutex = Mutex()
@@ -53,7 +56,7 @@ object GameTelemetryReader {
         forceRefresh: Boolean = false
     ): GameTelemetrySnapshot = withContext(Dispatchers.IO) {
         readMutex.withLock {
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             val cached = lastSnapshot
             if (!forceRefresh &&
                 cached != null &&
@@ -72,7 +75,7 @@ object GameTelemetryReader {
                 batteryTempText = temp,
                 fpsText = fps,
                 fpsDetail = detail,
-                capturedAtMs = System.currentTimeMillis()
+                capturedAtMs = SystemClock.elapsedRealtime()
             )
             lastPackage = targetPackage
             lastSnapshot = snapshot
@@ -140,6 +143,7 @@ object GameTelemetryReader {
                 listOf("dumpsys", "SurfaceFlinger", "--timestats")
             )
         }
+        val sampleElapsedMs = SystemClock.elapsedRealtime()
 
         if (!res.isExitSuccess || res.stdout.isBlank()) {
             return Pair("N/A", "SurfaceFlinger stats unavailable")
@@ -148,9 +152,6 @@ object GameTelemetryReader {
         val parsed = parseSurfaceFlingerLayer(res.stdout, targetPackage)
             ?: return Pair("N/A", "No valid frame stats for game")
 
-        // AOSP TimeStats has only global statsStart/statsEnd (epoch seconds) and NO per-layer timestamp.
-        // A single isolated dump cannot prove that a layer's frames are recent rather than hours old.
-        // Require a verified totalFrames increase within the same statsStart session; otherwise return N/A.
         val sessionStart = parsed.statsStartSec
         if (sessionStart == null || sessionStart <= 0L) {
             return Pair("N/A", "Freshness unverified (missing statsStart)")
@@ -159,27 +160,43 @@ object GameTelemetryReader {
         val previous = lastObservedLayerByPkg[targetPackage]
         lastObservedLayerByPkg[targetPackage] = LayerBaseline(
             statsStartSec = sessionStart,
-            totalFrames = parsed.totalFrames
+            totalFrames = parsed.totalFrames,
+            observedElapsedMs = sampleElapsedMs
         )
 
-        if (previous == null || previous.statsStartSec != sessionStart) {
-            return Pair("N/A", "Baseline captured; live freshness unverified on single dump")
+        if (previous == null) {
+            return Pair("N/A", "Baseline captured; awaiting next interval sample")
+        }
+
+        if (previous.statsStartSec != sessionStart) {
+            return Pair("N/A", "TimeStats session reset; new baseline captured")
+        }
+
+        val elapsedMs = sampleElapsedMs - previous.observedElapsedMs
+        if (elapsedMs < MIN_SAMPLING_INTERVAL_MS) {
+            return Pair("N/A", "Sampling interval too short")
+        }
+        if (elapsedMs > MAX_SAMPLING_INTERVAL_MS) {
+            return Pair("N/A", "Previous sample expired; new baseline captured")
         }
 
         val deltaFrames = parsed.totalFrames - previous.totalFrames
-        if (deltaFrames <= 0) {
-            return Pair("N/A", "Stale stats (no new frames rendered)")
+        if (deltaFrames < MIN_VALID_FRAME_SAMPLES) {
+            return Pair("N/A", "Insufficient new frames in interval")
+        }
+
+        val elapsedSec = elapsedMs.toDouble() / 1000.0
+        val currentFps = deltaFrames.toDouble() / elapsedSec
+        if (!currentFps.isFinite() || currentFps < 1.0 || currentFps > 240.0) {
+            return Pair("N/A", "Interval FPS out of valid range")
         }
 
         return Pair(
-            String.format(Locale.US, "%.1f FPS", parsed.averageFps),
-            "SurfaceFlinger active (+$deltaFrames frames)"
+            String.format(Locale.US, "%.1f FPS", currentFps),
+            "Sampled ($deltaFrames frames / ${String.format(Locale.US, "%.1fs", elapsedSec)})"
         )
     }
 
-    // Parses AOSP TimeStats.cpp text output:
-    // Global header has statsStart / statsEnd (epoch seconds); per-layer blocks contain
-    // layerName / packageName / totalFrames / averageFPS.
     private fun parseSurfaceFlingerLayer(
         stdout: String,
         targetPackage: String
@@ -194,30 +211,22 @@ object GameTelemetryReader {
         val statsStartRegex = Regex("^statsStart\\s*[=:]\\s*(\\d+)")
         val statsEndRegex = Regex("^statsEnd\\s*[=:]\\s*(\\d+)")
         val framesRegex = Regex("^totalFrames\\s*[=:]\\s*(\\d+)")
-        val fpsRegex = Regex("^averageFPS\\s*[=:]\\s*([0-9]+(?:\\.[0-9]+)?)")
 
         var statsStartSec: Long? = null
         var statsEndSec: Long? = null
         var inLayerSection = false
         var currentLayerMatchesPkg = false
         var currentFrames = -1
-        var currentFps: Float? = null
 
         var bestFrames = 0
-        var bestFps: Float? = null
 
         fun commitCurrentLayerIfValid() {
-            val fpsVal = currentFps
             if (inLayerSection &&
                 currentLayerMatchesPkg &&
                 currentFrames >= MIN_VALID_FRAME_SAMPLES &&
-                fpsVal != null &&
-                fpsVal.isFinite() &&
-                fpsVal in 1.0f..240.0f &&
                 currentFrames > bestFrames
             ) {
                 bestFrames = currentFrames
-                bestFps = fpsVal
             }
         }
 
@@ -241,7 +250,6 @@ object GameTelemetryReader {
                 commitCurrentLayerIfValid()
                 inLayerSection = true
                 currentFrames = -1
-                currentFps = null
                 currentLayerMatchesPkg = matchesPackageBoundary(line, targetPackage)
                 continue
             }
@@ -256,9 +264,6 @@ object GameTelemetryReader {
                 framesRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let {
                     currentFrames = it
                 }
-                fpsRegex.find(line)?.groupValues?.get(1)?.toFloatOrNull()?.let {
-                    currentFps = it
-                }
             }
         }
         commitCurrentLayerIfValid()
@@ -267,14 +272,12 @@ object GameTelemetryReader {
             return null
         }
 
-        val finalFps = bestFps ?: return null
         if (bestFrames < MIN_VALID_FRAME_SAMPLES) return null
 
         return ParsedSurfaceFlingerLayer(
             statsStartSec = statsStartSec,
             statsEndSec = statsEndSec,
-            totalFrames = bestFrames,
-            averageFps = finalFps
+            totalFrames = bestFrames
         )
     }
 
