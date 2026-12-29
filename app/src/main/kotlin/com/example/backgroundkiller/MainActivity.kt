@@ -83,6 +83,7 @@ class MainActivity : ComponentActivity() {
         LogManager.init(this)
         AppIconCache.init(this)
         ShellExecutor.init(this)
+        ShellExecutor.cancelPendingUnbind()
         SettingsRepository.init(this)
         UpdateChecker.init(this)
         try {
@@ -108,9 +109,11 @@ class MainActivity : ComponentActivity() {
         }
         val killerRunning = getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
             .getBoolean("killer_running", false)
-        if (!killerRunning && !AppOperationService.isServiceRunning) {
-            ShellExecutor.unbindShizukuService(this)
-        }
+        // Defers unbind safely if any ShellExecutor / Thermal operation lease is currently active
+        ShellExecutor.requestUnbindWhenIdle(
+            context = this,
+            forceKeepBound = killerRunning || AppOperationService.isServiceRunning
+        )
         super.onDestroy()
     }
 }
@@ -127,7 +130,7 @@ fun MainApp(shizukuEventTick: Int) {
 
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
     var interruptedJob by remember { mutableStateOf<ActiveJobRecord?>(null) }
-    var journalWarning by remember { mutableStateOf<String?>(null) }
+    var journalWarnings by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val updateState by UpdateChecker.uiState.collectAsState()
 
@@ -160,16 +163,26 @@ fun MainApp(shizukuEventTick: Int) {
             OperationJournal.migrateLegacyPrefsIfNeeded(context)
             OperationJournal.markInterruptedIfNotRunning(context, AppOperationService.isServiceRunning)
             ThermalPolicyCoordinator.reconcileOnStartup(context)
-            val warning = OperationJournal.consumeCorruptionWarning()
+
+            val warningsList = ArrayList<String>(2)
+            OperationJournal.consumeCorruptionWarning()?.let { opWarn ->
+                warningsList.add("App Operation Journal: $opWarn")
+            }
+            if (ThermalPolicyCoordinator.isJournalLockedDueToCorruption()) {
+                warningsList.add(
+                    "Thermal Policy Journal: Both primary and backup files are invalid. Thermal operations are locked and halted for safety to preserve your existing state."
+                )
+            }
+
             val pending = if (OperationJournal.hasPendingRecovery(context)) {
                 OperationJournal.getActiveJob(context)
             } else {
                 null
             }
-            Pair(pending, warning)
+            Pair(pending, warningsList.toList())
         }
         interruptedJob = startupCheck.first
-        journalWarning = startupCheck.second
+        journalWarnings = startupCheck.second
 
         UpdateChecker.checkOnAppLaunchIfDue(context)
     }
@@ -221,9 +234,10 @@ fun MainApp(shizukuEventTick: Int) {
         }
     }
 
-    journalWarning?.let { warnText ->
+    if (journalWarnings.isNotEmpty()) {
+        val combinedMessage = journalWarnings.joinToString(separator = "\n\n")
         AlertDialog(
-            onDismissRequest = { journalWarning = null },
+            onDismissRequest = { journalWarnings = emptyList() },
             title = {
                 Text(
                     text = "Journal Recovery Notice",
@@ -233,16 +247,18 @@ fun MainApp(shizukuEventTick: Int) {
                 )
             },
             text = {
-                Text(
-                    text = warnText,
-                    color = palette.textPrimary,
-                    fontFamily = palette.fontFamily,
-                    fontSize = 13.sp
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = combinedMessage,
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 13.sp
+                    )
+                }
             },
             confirmButton = {
                 Button(
-                    onClick = { journalWarning = null },
+                    onClick = { journalWarnings = emptyList() },
                     colors = ButtonDefaults.buttonColors(containerColor = palette.accentCyan)
                 ) {
                     Text("OK", color = palette.onAccentCyan, fontWeight = FontWeight.Bold)
