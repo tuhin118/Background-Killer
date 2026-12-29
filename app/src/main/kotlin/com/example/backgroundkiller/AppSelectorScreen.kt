@@ -11,7 +11,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,17 +42,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+
+private data class SelectorListItem(
+    val packageName: String,
+    val label: String
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,9 +67,11 @@ fun AppSelectorScreen(onBack: () -> Unit) {
     val sharedPref = remember { context.getSharedPreferences("WhitelistPrefs", Context.MODE_PRIVATE) }
     val statePref = remember { context.getSharedPreferences("ServiceState", Context.MODE_PRIVATE) }
 
-    var appList by remember { mutableStateOf<List<ApplicationInfo>>(emptyList()) }
+    var allApps by remember { mutableStateOf<List<SelectorListItem>>(emptyList()) }
     var whitelist by remember {
-        mutableStateOf(HashSet(sharedPref.getStringSet("whitelist", emptySet()) ?: emptySet()))
+        mutableStateOf<Set<String>>(
+            HashSet(sharedPref.getStringSet("whitelist", emptySet()) ?: emptySet())
+        )
     }
     var searchQuery by remember { mutableStateOf("") }
     var statusError by remember { mutableStateOf<String?>(null) }
@@ -87,7 +91,8 @@ fun AppSelectorScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         isKillerRunning = statePref.getBoolean("killer_running", false)
-        appList = withContext(Dispatchers.IO) {
+        allApps = withContext(Dispatchers.IO) {
+            AppIconCache.init(context)
             val pm = context.packageManager
             val protected = ProtectedPackages.getProtectedPackages(context)
             val apps = try {
@@ -99,29 +104,24 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                 (app.flags and ApplicationInfo.FLAG_SYSTEM) == 0 &&
                     !protected.contains(app.packageName) &&
                     pm.getLaunchIntentForPackage(app.packageName) != null
-            }.sortedBy {
-                try {
-                    pm.getApplicationLabel(it).toString().lowercase()
+            }.map { app ->
+                val label = try {
+                    pm.getApplicationLabel(app).toString().trim().ifEmpty { app.packageName }
                 } catch (_: Throwable) {
-                    it.packageName
+                    app.packageName
                 }
-            }
+                SelectorListItem(packageName = app.packageName, label = label)
+            }.sortedWith(compareBy<SelectorListItem>({ it.label.lowercase() }, { it.packageName }))
         }
     }
 
-    val filteredApps = remember(appList, searchQuery) {
-        val pm = context.packageManager
+    val filteredApps = remember(allApps, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            appList
+            allApps
         } else {
-            appList.filter { app ->
-                val name = try {
-                    pm.getApplicationLabel(app).toString().lowercase()
-                } catch (_: Throwable) {
-                    app.packageName.lowercase()
-                }
-                name.contains(q) || app.packageName.lowercase().contains(q)
+            allApps.filter { item ->
+                item.label.lowercase().contains(q) || item.packageName.lowercase().contains(q)
             }
         }
     }
@@ -139,7 +139,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "< BACK",
+                text = "< Back",
                 color = palette.accentCyan,
                 fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
@@ -148,7 +148,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "RAM CLEANER [${if (isKillerRunning) "ACTIVE" else "OFF"}]",
+                text = "RAM Cleaner [${if (isKillerRunning) "Active" else "Off"}]",
                 color = if (isKillerRunning) palette.accentGreen else palette.accentRed,
                 fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
@@ -159,7 +159,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
         }
 
         Text(
-            text = "Selected apps will NOT be killed. Shizuku, Launcher & Keyboard are auto-protected.",
+            text = "Selected apps will not be killed. Shizuku, Launcher & Keyboard are auto-protected.",
             color = palette.textSecondary,
             fontFamily = palette.fontFamily,
             fontSize = 11.sp,
@@ -181,7 +181,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
             onValueChange = { searchQuery = it },
             label = {
                 Text(
-                    text = "Search apps...",
+                    text = "Search by app name or package...",
                     color = palette.textSecondary,
                     fontFamily = palette.fontFamily,
                     fontSize = 12.sp
@@ -202,89 +202,21 @@ fun AppSelectorScreen(onBack: () -> Unit) {
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(items = filteredApps, key = { it.packageName }) { app ->
-                val isChecked = whitelist.contains(app.packageName)
-                val appName = remember(app.packageName) {
-                    try {
-                        context.packageManager.getApplicationLabel(app).toString()
-                    } catch (_: Throwable) {
-                        app.packageName
-                    }
-                }
-                val icon = remember(app.packageName) {
-                    try {
-                        context.packageManager.getApplicationIcon(app).toBitmap(96, 96).asImageBitmap()
-                    } catch (_: Throwable) {
-                        null
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(palette.surface, RoundedCornerShape(palette.cardCorner))
-                        .border(
-                            1.dp,
-                            if (isChecked) palette.accentGreen else palette.borderSubtle,
-                            RoundedCornerShape(palette.cardCorner)
-                        )
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (icon != null) {
-                            Image(
-                                bitmap = icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(32.dp)
-                            )
+            items(items = filteredApps, key = { it.packageName }) { item ->
+                val isChecked = whitelist.contains(item.packageName)
+                SelectorAppRow(
+                    item = item,
+                    isChecked = isChecked,
+                    onToggle = { checked ->
+                        val newWhitelist = if (checked) {
+                            HashSet(whitelist).apply { add(item.packageName) }
                         } else {
-                            Box(modifier = Modifier.size(32.dp))
+                            HashSet(whitelist).apply { remove(item.packageName) }
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = appName,
-                                color = palette.textPrimary,
-                                fontFamily = palette.fontFamily,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = app.packageName,
-                                color = palette.textSecondary,
-                                fontFamily = palette.fontFamily,
-                                fontSize = 9.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        whitelist = newWhitelist
+                        sharedPref.edit().putStringSet("whitelist", newWhitelist).apply()
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Switch(
-                        checked = isChecked,
-                        onCheckedChange = { checked ->
-                            val newWhitelist = if (checked) {
-                                HashSet(whitelist).apply { add(app.packageName) }
-                            } else {
-                                HashSet(whitelist).apply { remove(app.packageName) }
-                            }
-                            whitelist = newWhitelist
-                            sharedPref.edit().putStringSet("whitelist", newWhitelist).apply()
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = palette.onAccentGreen,
-                            checkedTrackColor = palette.accentGreen,
-                            uncheckedThumbColor = palette.textSecondary,
-                            uncheckedTrackColor = palette.surfaceAlt
-                        )
-                    )
-                }
+                )
             }
         }
 
@@ -333,7 +265,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                 modifier = Modifier.weight(1f).heightIn(min = 45.dp)
             ) {
                 Text(
-                    text = "START",
+                    text = "Start",
                     color = palette.onAccentGreen,
                     fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
@@ -354,7 +286,7 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                 modifier = Modifier.weight(1f).heightIn(min = 45.dp)
             ) {
                 Text(
-                    text = "STOP",
+                    text = "Stop",
                     color = palette.onAccentRed,
                     fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
@@ -363,5 +295,71 @@ fun AppSelectorScreen(onBack: () -> Unit) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SelectorAppRow(
+    item: SelectorListItem,
+    isChecked: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val palette = LocalAppPalette.current
+    // Cache-hit uses remembered snapshot with zero extra Compose state updates or main-thread decoding
+    val icon = rememberCachedAppIcon(item.packageName)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+            .border(
+                1.dp,
+                if (isChecked) palette.accentGreen else palette.borderSubtle,
+                RoundedCornerShape(palette.cardCorner)
+            )
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.label,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = item.packageName,
+                    color = palette.textSecondary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = isChecked,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = palette.onAccentGreen,
+                checkedTrackColor = palette.accentGreen,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.surfaceAlt
+            )
+        )
     }
 }
