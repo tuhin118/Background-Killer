@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,7 +46,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +57,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import kotlin.math.PI
+import kotlin.math.sin
 
 private data class DisableAppItem(
     val packageName: String,
@@ -179,6 +185,26 @@ fun AppDisableScreen(onBack: () -> Unit) {
 
     if (isThisScreenOp && (opState.isRunning || opState.isDone)) {
         val isRestore = opState.jobType == OperationType.RESTORE_DISABLE
+        val moveProgress = remember { Animatable(0f) }
+        var moveTargetPkg by remember { mutableStateOf("") }
+        val moveDistancePx = with(LocalDensity.current) { 78.dp.toPx() }
+
+        // Trigger lightweight Center-Move animation ONLY when an item is genuinely verified SUCCEEDED
+        LaunchedEffect(opState.lastOutcomeEventId, isRestore, opState.privilegeLost) {
+            if (!isRestore &&
+                opState.lastOutcomeEventId > 0L &&
+                opState.lastOutcomeSuccess &&
+                !opState.privilegeLost &&
+                opState.lastOutcomePackage.isNotBlank()
+            ) {
+                moveTargetPkg = opState.lastOutcomePackage
+                moveProgress.snapTo(0f)
+                moveProgress.animateTo(1f, animationSpec = tween(durationMillis = 300))
+            } else if (!opState.lastOutcomeSuccess || opState.privilegeLost) {
+                moveTargetPkg = ""
+                moveProgress.snapTo(0f)
+            }
+        }
 
         Column(
             modifier = Modifier
@@ -193,22 +219,79 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     if (opState.isRunning) {
                         Text(
-                            text = if (isRestore) "RESTORING APPS..." else "DISABLING APPS...",
+                            text = if (isRestore) "Restoring Apps..." else "Disabling Apps...",
                             color = if (isRestore) palette.accentGreen else palette.accentRed,
                             fontFamily = palette.fontFamily,
-                            fontSize = 20.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(bottom = 20.dp)
+                            modifier = Modifier.padding(bottom = 16.dp)
                         )
-                        if (opState.currentPackage.isNotBlank()) {
-                            val cachedIcon = rememberCachedAppIcon(opState.currentPackage)
-                            Image(
-                                bitmap = cachedIcon,
-                                contentDescription = null,
-                                modifier = Modifier.size(96.dp)
-                            )
-                            Spacer(modifier = Modifier.height(14.dp))
+
+                        val displayPkg = opState.currentPackage.ifBlank { moveTargetPkg }
+                        val isAnimatingMove = !isRestore &&
+                            displayPkg.isNotBlank() &&
+                            displayPkg == moveTargetPkg &&
+                            moveProgress.value > 0f
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(if (isRestore) 110.dp else 170.dp),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            if (displayPkg.isNotBlank()) {
+                                val cachedIcon = rememberCachedAppIcon(displayPkg)
+                                Image(
+                                    bitmap = cachedIcon,
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .size(80.dp)
+                                        .graphicsLayer {
+                                            if (isAnimatingMove) {
+                                                val p = moveProgress.value.coerceIn(0f, 1f)
+                                                translationY = p * moveDistancePx
+                                                val s = 1f - (0.55f * p)
+                                                scaleX = s
+                                                scaleY = s
+                                                alpha = 1f - (0.8f * p)
+                                            }
+                                        }
+                                )
+                            }
+
+                            if (!isRestore) {
+                                val pulseScale = if (isAnimatingMove) {
+                                    1f + (0.06f * sin(moveProgress.value * PI).toFloat())
+                                } else {
+                                    1f
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .graphicsLayer {
+                                            scaleX = pulseScale
+                                            scaleY = pulseScale
+                                        }
+                                        .background(palette.surface, RoundedCornerShape(palette.cardCorner))
+                                        .border(
+                                            1.dp,
+                                            if (isAnimatingMove) palette.accentRed else palette.borderSubtle,
+                                            RoundedCornerShape(palette.cardCorner)
+                                        )
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "Disabled (${opState.succeededCount})",
+                                        color = palette.accentRed,
+                                        fontFamily = palette.fontFamily,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
+
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = opState.currentAppName.ifBlank { opState.currentPackage },
                             color = palette.textPrimary,
@@ -217,9 +300,9 @@ fun AppDisableScreen(onBack: () -> Unit) {
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Progress: ${opState.processedCount}/${opState.totalCount} | OK: ${opState.succeededCount} | Failed: ${opState.failedCount}",
+                            text = "Progress: ${opState.processedCount}/${opState.totalCount} | Verified OK: ${opState.succeededCount} | Failed: ${opState.failedCount}",
                             color = palette.textSecondary,
                             fontFamily = palette.fontFamily,
                             fontSize = 12.sp
@@ -227,12 +310,12 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     } else {
                         val allGood = opState.failedCount == 0 && !opState.privilegeLost && opState.succeededCount > 0
                         val headerText = when {
-                            opState.privilegeLost -> "PAUSED: PRIVILEGE LOST"
-                            opState.failedCount > 0 && opState.succeededCount == 0 -> "OPERATION FAILED"
-                            opState.failedCount > 0 -> "COMPLETED WITH ERRORS"
-                            allGood && isRestore -> "APPS RESTORED"
-                            allGood -> "APPS DISABLED"
-                            else -> "OPERATION FINISHED"
+                            opState.privilegeLost -> "Operation Paused: Privilege Lost"
+                            opState.failedCount > 0 && opState.succeededCount == 0 -> "Operation Failed"
+                            opState.failedCount > 0 -> "Completed with Errors"
+                            allGood && isRestore -> "Apps Restored"
+                            allGood -> "Apps Disabled"
+                            else -> "Operation Finished"
                         }
                         val headerColor = when {
                             opState.privilegeLost || opState.failedCount > 0 -> palette.accentRed
@@ -243,7 +326,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                             text = headerText,
                             color = headerColor,
                             fontFamily = palette.fontFamily,
-                            fontSize = 20.sp,
+                            fontSize = 19.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(10.dp))
@@ -264,7 +347,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                                 contentColor = palette.onAccentCyan
                             )
                         ) {
-                            Text("BACK TO LIST", fontFamily = palette.fontFamily, fontWeight = FontWeight.Bold)
+                            Text("Back to List", fontFamily = palette.fontFamily, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -288,7 +371,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "< BACK",
+                    text = "< Back",
                     color = palette.accentCyan,
                     fontFamily = palette.fontFamily,
                     fontSize = 14.sp,
@@ -297,7 +380,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "DISABLE APPS ($managedDisabledCount disabled)",
+                    text = "Disable Apps ($managedDisabledCount disabled)",
                     color = palette.accentRed,
                     fontFamily = palette.fontFamily,
                     fontSize = 14.sp,
@@ -308,7 +391,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
             }
 
             Text(
-                text = "Select apps to DISABLE (Launcher & Keyboard auto-protected)",
+                text = "Select apps to Disable (Launcher & Keyboard auto-protected)",
                 color = palette.textSecondary,
                 fontFamily = palette.fontFamily,
                 fontSize = 11.sp,
@@ -355,7 +438,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 if (selectedApps.isNotEmpty()) {
                     item(key = "header_selected_disable") {
                         DisableSectionHeader(
-                            title = "SELECTED TO DISABLE (${selectedApps.size})",
+                            title = "Selected to Disable (${selectedApps.size})",
                             color = palette.accentRed
                         )
                     }
@@ -380,7 +463,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                 if (otherApps.isNotEmpty()) {
                     item(key = "header_other_disable") {
                         DisableSectionHeader(
-                            title = "OTHER APPS (${otherApps.size})",
+                            title = "Other Apps (${otherApps.size})",
                             color = palette.textSecondary
                         )
                     }
@@ -421,7 +504,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     modifier = Modifier.weight(1f).heightIn(min = 45.dp)
                 ) {
                     Text(
-                        text = "DISABLE",
+                        text = "Disable",
                         color = palette.onAccentRed,
                         fontFamily = palette.fontFamily,
                         fontWeight = FontWeight.Bold,
@@ -445,7 +528,7 @@ fun AppDisableScreen(onBack: () -> Unit) {
                     modifier = Modifier.weight(1f).heightIn(min = 45.dp)
                 ) {
                     Text(
-                        text = "RESTORE",
+                        text = "Restore",
                         color = palette.onAccentGreen,
                         fontFamily = palette.fontFamily,
                         fontWeight = FontWeight.Bold,
