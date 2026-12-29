@@ -12,11 +12,13 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process as AndroidProcess
 import android.provider.Settings
+import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,6 +33,7 @@ import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 enum class PrivilegeProvider {
     NONE,
@@ -251,8 +254,10 @@ object ProtectedPackages {
 
 object ShellExecutor {
 
+    private const val LOG_TAG = "ShellExecutor"
     private const val ROOT_TIMEOUT_MS = 4_500L
     private const val CMD_TIMEOUT_MS = 10_000L
+    private const val TELEMETRY_TIMEOUT_MS = 3_500L
     private const val BIND_TIMEOUT_MS = 4_000L
     private const val ROOT_CACHE_TTL_MS = 30_000L
     private const val USER_SERVICE_TAG = "bg_killer_shell"
@@ -326,9 +331,6 @@ object ShellExecutor {
         }
     }
 
-    // TOCTOU-free lease acquisition:
-    // Waits on unbindDoneSignal if an unbind is currently in progress, preventing any new lease
-    // from running concurrently with an executing unbindShizukuService().
     suspend fun <T> withOperationLease(context: Context, block: suspend () -> T): T {
         val appCtx = context.applicationContext
         while (true) {
@@ -399,8 +401,6 @@ object ShellExecutor {
         }
     }
 
-    // Runs outside leaseLock (no Main-thread blocking) and serializes with getOrBindUserService via shizukuBindMutex.
-    // unbindingInProgress remains true for the entire duration so no lease can start until cleanup completes.
     private fun launchProtectedUnbind(appCtx: Context, doneSignal: CompletableDeferred<Unit>) {
         unbindScope.launch {
             try {
@@ -520,7 +520,6 @@ object ShellExecutor {
         return result.isExitSuccess && result.stdout.contains("uid=0")
     }
 
-    // Public entry point routes safely through lease-aware unbind protection
     fun unbindShizukuService(context: Context) {
         requestUnbindWhenIdle(context, forceKeepBound = false)
     }
@@ -616,7 +615,9 @@ object ShellExecutor {
                 if (args == listOf("ps", "-A", "-o", "NAME")) null else "Disallowed 'ps' template"
             }
             "dumpsys" -> {
-                if (args == listOf("dumpsys", "activity", "processes")) null else "Disallowed 'dumpsys' template"
+                val allowedActivity = args == listOf("dumpsys", "activity", "processes")
+                val allowedSurfaceFlinger = isSurfaceFlingerTelemetryTemplate(args)
+                if (allowedActivity || allowedSurfaceFlinger) null else "Disallowed 'dumpsys' template"
             }
             "pidof" -> {
                 if (args.size == 2 && ProtectedPackages.isValidPackageName(args[1])) null else "Invalid 'pidof' package"
@@ -643,6 +644,11 @@ object ShellExecutor {
             "cmd" -> validateCmdGameTemplate(args)
             else -> "Disallowed binary: ${args[0]}"
         }
+    }
+
+    private fun isSurfaceFlingerTelemetryTemplate(args: List<String>): Boolean {
+        return args == listOf("dumpsys", "SurfaceFlinger", "--timestats") ||
+            args == listOf("dumpsys", "SurfaceFlinger", "--timestats", "-dump")
     }
 
     private fun validateCmdGameTemplate(args: List<String>): String? {
@@ -684,6 +690,50 @@ object ShellExecutor {
         }
     }
 
+    // Executes read-only telemetry probes off the Main thread without adding entries to LogManager/SharedCommandTerminal.
+    // Security validation failures and permission errors are still logged to system log / security log.
+    suspend fun executeSilentTelemetry(
+        context: Context,
+        args: List<String>
+    ): CommandResult = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        val cmdText = args.joinToString(" ")
+        val validationError = validateCommandTemplate(args)
+        if (validationError != null) {
+            LogManager.logCommand(cmdText, false, CommandType.APP_API, validationError)
+            return@withContext CommandResult(-1, "", validationError, false, CommandType.APP_API, cmdText)
+        }
+        if (!isSurfaceFlingerTelemetryTemplate(args)) {
+            val err = "Disallowed silent telemetry template"
+            LogManager.logCommand(cmdText, false, CommandType.APP_API, err)
+            return@withContext CommandResult(-1, "", err, false, CommandType.APP_API, cmdText)
+        }
+
+        withOperationLease(context) {
+            coroutineContext.ensureActive()
+            val provider = detectProvider(context, forceRefreshRoot = false)
+            when (provider) {
+                PrivilegeProvider.ROOT -> {
+                    val res = runLocalProcess(listOf("su", "-c", cmdText), TELEMETRY_TIMEOUT_MS, CommandType.ROOT, log = false)
+                    if (!res.isExitSuccess && res.stderr.contains("SecurityException", ignoreCase = true)) {
+                        Log.w(LOG_TAG, "Telemetry security rejection: ${res.stderr}")
+                    }
+                    res
+                }
+                PrivilegeProvider.SHIZUKU -> {
+                    val res = executeViaShizuku(context, args, cmdText, recordInHistory = false, timeoutMs = TELEMETRY_TIMEOUT_MS)
+                    if (!res.isExitSuccess && res.stderr.contains("SecurityException", ignoreCase = true)) {
+                        Log.w(LOG_TAG, "Telemetry Shizuku security rejection: ${res.stderr}")
+                    }
+                    res
+                }
+                PrivilegeProvider.NONE -> {
+                    CommandResult(-1, "", "Privilege unavailable", false, CommandType.APP_API, cmdText)
+                }
+            }
+        }
+    }
+
     suspend fun executeCommand(
         context: Context,
         args: List<String>,
@@ -708,7 +758,7 @@ object ShellExecutor {
                         if (!stillRoot) {
                             invalidateRootCache()
                             if (isShizukuPermissionGranted()) {
-                                return@withOperationLease executeViaShizuku(context, args, cmdText)
+                                return@withOperationLease executeViaShizuku(context, args, cmdText, recordInHistory = true, timeoutMs = CMD_TIMEOUT_MS)
                             }
                         }
                     }
@@ -722,7 +772,7 @@ object ShellExecutor {
                 }
 
                 PrivilegeProvider.SHIZUKU -> {
-                    executeViaShizuku(context, args, cmdText)
+                    executeViaShizuku(context, args, cmdText, recordInHistory = true, timeoutMs = CMD_TIMEOUT_MS)
                 }
 
                 PrivilegeProvider.NONE -> {
@@ -741,11 +791,15 @@ object ShellExecutor {
     private suspend fun executeViaShizuku(
         context: Context,
         args: List<String>,
-        cmdText: String
+        cmdText: String,
+        recordInHistory: Boolean,
+        timeoutMs: Long
     ): CommandResult {
         if (!isShizukuPermissionGranted()) {
             val msg = "Shizuku binder dead or permission denied"
-            LogManager.logCommand(cmdText, false, CommandType.SHIZUKU, msg)
+            if (recordInHistory) {
+                LogManager.logCommand(cmdText, false, CommandType.SHIZUKU, msg)
+            }
             return CommandResult(-1, "", msg, false, CommandType.SHIZUKU, cmdText)
         }
 
@@ -760,29 +814,37 @@ object ShellExecutor {
                 val stderr = json.optString("stderr", "")
                 val timedOut = json.optBoolean("timedOut", false)
                 val res = CommandResult(exitCode, stdout, stderr, timedOut, CommandType.SHIZUKU, cmdText)
-                LogManager.logCommand(
-                    command = cmdText,
-                    success = res.isExitSuccess,
-                    type = CommandType.SHIZUKU,
-                    result = if (res.isExitSuccess) stdout.ifBlank { "Exit 0" } else stderr.ifBlank { "Exit $exitCode" }
-                )
+                if (recordInHistory) {
+                    LogManager.logCommand(
+                        command = cmdText,
+                        success = res.isExitSuccess,
+                        type = CommandType.SHIZUKU,
+                        result = if (res.isExitSuccess) stdout.ifBlank { "Exit 0" } else stderr.ifBlank { "Exit $exitCode" }
+                    )
+                }
                 return res
             } catch (_: Throwable) {
                 boundUserService = null
             }
         }
 
-        val fallbackRes = runViaIShizukuServiceFallback(args, cmdText)
-        LogManager.logCommand(
-            command = cmdText,
-            success = fallbackRes.isExitSuccess,
-            type = CommandType.SHIZUKU,
-            result = if (fallbackRes.isExitSuccess) fallbackRes.stdout.ifBlank { "Exit 0" } else fallbackRes.stderr.ifBlank { "Exit ${fallbackRes.exitCode}" }
-        )
+        val fallbackRes = runViaIShizukuServiceFallback(args, cmdText, timeoutMs)
+        if (recordInHistory) {
+            LogManager.logCommand(
+                command = cmdText,
+                success = fallbackRes.isExitSuccess,
+                type = CommandType.SHIZUKU,
+                result = if (fallbackRes.isExitSuccess) fallbackRes.stdout.ifBlank { "Exit 0" } else fallbackRes.stderr.ifBlank { "Exit ${fallbackRes.exitCode}" }
+            )
+        }
         return fallbackRes
     }
 
-    private fun runViaIShizukuServiceFallback(args: List<String>, cmdText: String): CommandResult {
+    private fun runViaIShizukuServiceFallback(
+        args: List<String>,
+        cmdText: String,
+        timeoutMs: Long
+    ): CommandResult {
         return try {
             val binder = Shizuku.getBinder()
                 ?: return CommandResult(-1, "", "Shizuku binder is null", false, CommandType.SHIZUKU, cmdText)
@@ -798,7 +860,7 @@ object ShellExecutor {
                     BufferedReader(InputStreamReader(ParcelFileDescriptor.AutoCloseInputStream(remote.inputStream))).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
-                            if (outBuilder.length < 16_384) {
+                            if (outBuilder.length < 32_768) {
                                 if (outBuilder.isNotEmpty()) outBuilder.append('\n')
                                 outBuilder.append(line)
                             }
@@ -839,7 +901,7 @@ object ShellExecutor {
                 }
             }.apply { isDaemon = true; start() }
 
-            val finished = waitDone.await(CMD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val finished = waitDone.await(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) {
                 try {
                     remote.destroy()
@@ -878,7 +940,7 @@ object ShellExecutor {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
-                            if (outBuilder.length < 16_384) {
+                            if (outBuilder.length < 32_768) {
                                 if (outBuilder.isNotEmpty()) outBuilder.append('\n')
                                 outBuilder.append(line)
                             }
