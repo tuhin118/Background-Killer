@@ -29,8 +29,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 object AppIconCache {
 
     private const val ICON_SIZE_PX = 96
-    private const val MIN_CACHE_KB = 4 * 1024
-    private const val MAX_CACHE_KB = 12 * 1024
+    // 3 MB minimum bound tuned for 2GB RAM devices (~85 downscaled icons at ~36KB each)
+    private const val MIN_CACHE_KB = 3 * 1024
+    private const val MAX_CACHE_KB = 10 * 1024
 
     private data class CachedIconEntry(
         val bitmap: Bitmap,
@@ -48,7 +49,7 @@ object AppIconCache {
 
     private val maxCacheKb: Int by lazy {
         val maxAppMemKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
-        (maxAppMemKb / 16).coerceIn(MIN_CACHE_KB, MAX_CACHE_KB)
+        (maxAppMemKb / 20).coerceIn(MIN_CACHE_KB, MAX_CACHE_KB)
     }
 
     private val lruCache: LruCache<String, CachedIconEntry> by lazy {
@@ -56,7 +57,7 @@ object AppIconCache {
             override fun sizeOf(key: String, value: CachedIconEntry): Int {
                 return value.sizeKb.coerceAtLeast(1)
             }
-            // Do not manually recycle bitmaps here so in-flight Compose frames never hit recycled bitmap errors
+            // Do not manually recycle bitmaps so active Compose frames never hit recycled bitmap crashes
         }
     }
 
@@ -185,15 +186,17 @@ object AppIconCache {
 @Composable
 fun rememberCachedAppIcon(packageName: String): ImageBitmap {
     val context = LocalContext.current
+    val initialCached = remember(packageName) { AppIconCache.getCachedOrNull(packageName) }
     var icon by remember(packageName) {
-        mutableStateOf(AppIconCache.getCachedOrNull(packageName) ?: AppIconCache.getFallbackIcon())
+        mutableStateOf(initialCached ?: AppIconCache.getFallbackIcon())
     }
 
-    LaunchedEffect(packageName) {
-        if (AppIconCache.getCachedOrNull(packageName) == null) {
-            icon = AppIconCache.getOrLoadIcon(context, packageName)
-        } else {
-            AppIconCache.getCachedOrNull(packageName)?.let { icon = it }
+    LaunchedEffect(packageName, initialCached != null) {
+        if (initialCached == null) {
+            val loaded = AppIconCache.getOrLoadIcon(context, packageName)
+            if (icon !== loaded) {
+                icon = loaded
+            }
         }
     }
 
