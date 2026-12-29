@@ -29,8 +29,8 @@ object GameTelemetryReader {
     private const val MAX_SAMPLING_INTERVAL_MS = 15_000L
 
     private data class ParsedSurfaceFlingerLayer(
-        val statsStartSec: Long?,
-        val statsEndSec: Long?,
+        val statsStartSec: Long,
+        val statsEndSec: Long,
         val totalFrames: Int
     )
 
@@ -153,10 +153,6 @@ object GameTelemetryReader {
             ?: return Pair("N/A", "No valid frame stats for game")
 
         val sessionStart = parsed.statsStartSec
-        if (sessionStart == null || sessionStart <= 0L) {
-            return Pair("N/A", "Freshness unverified (missing statsStart)")
-        }
-
         val previous = lastObservedLayerByPkg[targetPackage]
         lastObservedLayerByPkg[targetPackage] = LayerBaseline(
             statsStartSec = sessionStart,
@@ -268,15 +264,18 @@ object GameTelemetryReader {
         }
         commitCurrentLayerIfValid()
 
-        if (statsStartSec != null && statsEndSec != null && statsEndSec!! <= statsStartSec!!) {
+        // Both statsStartSec and statsEndSec must be present, strictly positive, and end > start
+        val startSec = statsStartSec ?: return null
+        val endSec = statsEndSec ?: return null
+        if (startSec <= 0L || endSec <= 0L || endSec <= startSec) {
             return null
         }
 
         if (bestFrames < MIN_VALID_FRAME_SAMPLES) return null
 
         return ParsedSurfaceFlingerLayer(
-            statsStartSec = statsStartSec,
-            statsEndSec = statsEndSec,
+            statsStartSec = startSec,
+            statsEndSec = endSec,
             totalFrames = bestFrames
         )
     }
