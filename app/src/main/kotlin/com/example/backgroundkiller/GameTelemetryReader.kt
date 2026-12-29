@@ -25,6 +25,18 @@ object GameTelemetryReader {
     private const val MIN_REFRESH_INTERVAL_MS = 1_500L
     private const val MIN_VALID_FRAME_SAMPLES = 10
 
+    private data class ParsedSurfaceFlingerLayer(
+        val statsStartSec: Long?,
+        val statsEndSec: Long?,
+        val totalFrames: Int,
+        val averageFps: Float
+    )
+
+    private data class LayerBaseline(
+        val statsStartSec: Long,
+        val totalFrames: Int
+    )
+
     private val readMutex = Mutex()
 
     @Volatile
@@ -32,6 +44,8 @@ object GameTelemetryReader {
 
     @Volatile
     private var lastSnapshot: GameTelemetrySnapshot? = null
+
+    private val lastObservedLayerByPkg = HashMap<String, LayerBaseline>()
 
     suspend fun readTelemetry(
         context: Context,
@@ -131,28 +145,60 @@ object GameTelemetryReader {
             return Pair("N/A", "SurfaceFlinger stats unavailable")
         }
 
-        return parseSurfaceFlingerFps(res.stdout, targetPackage)
+        val parsed = parseSurfaceFlingerLayer(res.stdout, targetPackage)
+            ?: return Pair("N/A", "No valid frame stats for game")
+
+        // AOSP TimeStats has only global statsStart/statsEnd (epoch seconds) and NO per-layer timestamp.
+        // A single isolated dump cannot prove that a layer's frames are recent rather than hours old.
+        // Require a verified totalFrames increase within the same statsStart session; otherwise return N/A.
+        val sessionStart = parsed.statsStartSec
+        if (sessionStart == null || sessionStart <= 0L) {
+            return Pair("N/A", "Freshness unverified (missing statsStart)")
+        }
+
+        val previous = lastObservedLayerByPkg[targetPackage]
+        lastObservedLayerByPkg[targetPackage] = LayerBaseline(
+            statsStartSec = sessionStart,
+            totalFrames = parsed.totalFrames
+        )
+
+        if (previous == null || previous.statsStartSec != sessionStart) {
+            return Pair("N/A", "Baseline captured; live freshness unverified on single dump")
+        }
+
+        val deltaFrames = parsed.totalFrames - previous.totalFrames
+        if (deltaFrames <= 0) {
+            return Pair("N/A", "Stale stats (no new frames rendered)")
+        }
+
+        return Pair(
+            String.format(Locale.US, "%.1f FPS", parsed.averageFps),
+            "SurfaceFlinger active (+$deltaFrames frames)"
+        )
     }
 
-    // Parses strictly for a matching layer belonging to targetPackage with >= MIN_VALID_FRAME_SAMPLES.
-    // Returns N/A if stats are disabled, stale, incomplete, or game is not rendering frames.
-    private fun parseSurfaceFlingerFps(stdout: String, targetPackage: String): Pair<String, String> {
+    // Parses AOSP TimeStats.cpp text output:
+    // Global header has statsStart / statsEnd (epoch seconds); per-layer blocks contain
+    // layerName / packageName / totalFrames / averageFPS.
+    private fun parseSurfaceFlingerLayer(
+        stdout: String,
+        targetPackage: String
+    ): ParsedSurfaceFlingerLayer? {
         val lowerAll = stdout.lowercase(Locale.US)
         if (lowerAll.contains("timestats enabled = false") ||
             lowerAll.contains("timestats is disabled")
         ) {
-            return Pair("N/A", "TimeStats disabled by system")
+            return null
         }
 
-        val startMatch = Regex("statsStart\\s*=\\s*(\\d+)").find(stdout)?.groupValues?.get(1)?.toLongOrNull()
-        val endMatch = Regex("statsEnd\\s*=\\s*(\\d+)").find(stdout)?.groupValues?.get(1)?.toLongOrNull()
-        if (startMatch != null && endMatch != null && endMatch <= startMatch) {
-            return Pair("N/A", "No active frame interval")
-        }
+        val statsStartRegex = Regex("^statsStart\\s*[=:]\\s*(\\d+)")
+        val statsEndRegex = Regex("^statsEnd\\s*[=:]\\s*(\\d+)")
+        val framesRegex = Regex("^totalFrames\\s*[=:]\\s*(\\d+)")
+        val fpsRegex = Regex("^averageFPS\\s*[=:]\\s*([0-9]+(?:\\.[0-9]+)?)")
 
-        val framesRegex = Regex("totalFrames\\s*[=:]\\s*(\\d+)")
-        val fpsRegex = Regex("averageFPS\\s*[=:]\\s*([0-9]+(?:\\.[0-9]+)?)")
-
+        var statsStartSec: Long? = null
+        var statsEndSec: Long? = null
+        var inLayerSection = false
         var currentLayerMatchesPkg = false
         var currentFrames = -1
         var currentFps: Float? = null
@@ -162,7 +208,8 @@ object GameTelemetryReader {
 
         fun commitCurrentLayerIfValid() {
             val fpsVal = currentFps
-            if (currentLayerMatchesPkg &&
+            if (inLayerSection &&
+                currentLayerMatchesPkg &&
                 currentFrames >= MIN_VALID_FRAME_SAMPLES &&
                 fpsVal != null &&
                 fpsVal.isFinite() &&
@@ -178,25 +225,34 @@ object GameTelemetryReader {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
 
+            if (!inLayerSection) {
+                statsStartRegex.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let {
+                    statsStartSec = it
+                }
+                statsEndRegex.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let {
+                    statsEndSec = it
+                }
+            }
+
             val isLayerHeader = line.startsWith("layerName", ignoreCase = true) ||
-                line.startsWith("LayerName", ignoreCase = true) ||
                 line.startsWith("Layer ", ignoreCase = false)
 
             if (isLayerHeader) {
                 commitCurrentLayerIfValid()
+                inLayerSection = true
                 currentFrames = -1
                 currentFps = null
                 currentLayerMatchesPkg = matchesPackageBoundary(line, targetPackage)
                 continue
             }
 
-            if (line.startsWith("packageName", ignoreCase = true)) {
+            if (inLayerSection && line.startsWith("packageName", ignoreCase = true)) {
                 if (matchesPackageBoundary(line, targetPackage)) {
                     currentLayerMatchesPkg = true
                 }
             }
 
-            if (currentLayerMatchesPkg) {
+            if (inLayerSection && currentLayerMatchesPkg) {
                 framesRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let {
                     currentFrames = it
                 }
@@ -207,15 +263,19 @@ object GameTelemetryReader {
         }
         commitCurrentLayerIfValid()
 
-        val finalFps = bestFps
-        return if (finalFps != null && bestFrames >= MIN_VALID_FRAME_SAMPLES) {
-            Pair(
-                String.format(Locale.US, "%.1f FPS", finalFps),
-                "SurfaceFlinger ($bestFrames frames)"
-            )
-        } else {
-            Pair("N/A", "No active frame stats for game")
+        if (statsStartSec != null && statsEndSec != null && statsEndSec!! <= statsStartSec!!) {
+            return null
         }
+
+        val finalFps = bestFps ?: return null
+        if (bestFrames < MIN_VALID_FRAME_SAMPLES) return null
+
+        return ParsedSurfaceFlingerLayer(
+            statsStartSec = statsStartSec,
+            statsEndSec = statsEndSec,
+            totalFrames = bestFrames,
+            averageFps = finalFps
+        )
     }
 
     private fun matchesPackageBoundary(line: String, pkg: String): Boolean {
