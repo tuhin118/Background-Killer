@@ -55,6 +55,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
+private class CrosshairPathCache(
+    var shape: Int = -1,
+    var radius: Float = -1f,
+    var cx: Float = -1f,
+    var cy: Float = -1f
+)
+
 @Composable
 fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -87,6 +94,10 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
     val previewSizeDp = 80.dp
     val previewHalfPx = with(LocalDensity.current) { previewSizeDp.toPx() / 2f }
 
+    // Reusable Path + geometry key cache prevents per-frame Path allocations during drag gestures
+    val cachedPath = remember { Path() }
+    val pathCache = remember { CrosshairPathCache() }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -100,7 +111,7 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "< BACK",
+                text = "< Back",
                 color = palette.accentCyan,
                 fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
@@ -108,7 +119,7 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                 modifier = Modifier.clickable { onBack() }
             )
             Text(
-                text = "AIM CUSTOMIZER [${if (isAimRunning) "ON" else "OFF"}]",
+                text = "Aim Customizer [${if (isAimRunning) "On" else "Off"}]",
                 color = if (isAimRunning) palette.accentGreen else palette.accentCyan,
                 fontFamily = palette.fontFamily,
                 fontSize = 14.sp,
@@ -254,8 +265,6 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                         val gap = 2.dp.toPx() * crosshairSize
                         val len = 6.dp.toPx() * crosshairSize
 
-                        val path = Path()
-
                         when (selectedShape) {
                             0 -> {
                                 drawLine(shadowColor, Offset(center.x, center.y - gap - len), Offset(center.x, center.y - gap), strokeWidth = shadowStroke, cap = StrokeCap.Round)
@@ -272,22 +281,32 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                                 drawCircle(shadowColor, r, center, style = Stroke(width = shadowStroke))
                                 drawCircle(outlineColor, r, center, style = Stroke(width = stroke))
                             }
-                            2 -> {
-                                path.moveTo(center.x, center.y - r)
-                                path.lineTo(center.x + r, center.y + r)
-                                path.lineTo(center.x - r, center.y + r)
-                                path.close()
-                                drawPath(path, shadowColor, style = Stroke(width = shadowStroke))
-                                drawPath(path, outlineColor, style = Stroke(width = stroke))
-                            }
-                            3 -> {
-                                path.moveTo(center.x - r, center.y - r)
-                                path.lineTo(center.x + r, center.y - r)
-                                path.lineTo(center.x + r, center.y + r)
-                                path.lineTo(center.x - r, center.y + r)
-                                path.close()
-                                drawPath(path, shadowColor, style = Stroke(width = shadowStroke))
-                                drawPath(path, outlineColor, style = Stroke(width = stroke))
+                            2, 3 -> {
+                                if (pathCache.shape != selectedShape ||
+                                    pathCache.radius != r ||
+                                    pathCache.cx != center.x ||
+                                    pathCache.cy != center.y
+                                ) {
+                                    cachedPath.reset()
+                                    if (selectedShape == 2) {
+                                        cachedPath.moveTo(center.x, center.y - r)
+                                        cachedPath.lineTo(center.x + r, center.y + r)
+                                        cachedPath.lineTo(center.x - r, center.y + r)
+                                        cachedPath.close()
+                                    } else {
+                                        cachedPath.moveTo(center.x - r, center.y - r)
+                                        cachedPath.lineTo(center.x + r, center.y - r)
+                                        cachedPath.lineTo(center.x + r, center.y + r)
+                                        cachedPath.lineTo(center.x - r, center.y + r)
+                                        cachedPath.close()
+                                    }
+                                    pathCache.shape = selectedShape
+                                    pathCache.radius = r
+                                    pathCache.cx = center.x
+                                    pathCache.cy = center.y
+                                }
+                                drawPath(cachedPath, shadowColor, style = Stroke(width = shadowStroke))
+                                drawPath(cachedPath, outlineColor, style = Stroke(width = stroke))
                             }
                             else -> {
                                 drawCircle(shadowColor, r / 1.5f, center)
@@ -343,7 +362,7 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                 shape = RoundedCornerShape(palette.cardCorner)
             ) {
                 Text(
-                    text = if (isAimRunning) "SAVE & UPDATE" else "SAVE & START",
+                    text = if (isAimRunning) "Save & Update" else "Save & Start",
                     color = palette.onAccentGreen,
                     fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
@@ -365,7 +384,7 @@ fun CrosshairSettingsScreen(onBack: () -> Unit) {
                 shape = RoundedCornerShape(palette.cardCorner)
             ) {
                 Text(
-                    text = "STOP AIM",
+                    text = "Stop Aim",
                     color = palette.onAccentRed,
                     fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold,
