@@ -14,7 +14,10 @@ import android.os.Process as AndroidProcess
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -262,10 +265,13 @@ object ShellExecutor {
     private val privilegeMutex = Mutex()
     private val shizukuBindMutex = Mutex()
     private val leaseLock = Any()
+    private val unbindScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listenersRegistered = AtomicBoolean(false)
 
     private var activeOperationLeases: Int = 0
     private var unbindRequestedWhenIdle: Boolean = false
+    private var unbindingInProgress: Boolean = false
+    private var unbindDoneSignal: CompletableDeferred<Unit>? = null
 
     @Volatile
     private var cachedRootAvailable: Boolean? = null
@@ -320,14 +326,27 @@ object ShellExecutor {
         }
     }
 
-    // Tracks actual in-flight operation lifecycle via explicit ref-count (not Mutex.isLocked).
-    // If MainActivity destroys mid-operation, unbind is deferred until the outermost lease finishes.
+    // TOCTOU-free lease acquisition:
+    // Waits on unbindDoneSignal if an unbind is currently in progress, preventing any new lease
+    // from running concurrently with an executing unbindShizukuService().
     suspend fun <T> withOperationLease(context: Context, block: suspend () -> T): T {
         val appCtx = context.applicationContext
-        synchronized(leaseLock) {
-            activeOperationLeases++
-            unbindRequestedWhenIdle = false
+        while (true) {
+            val waitSignal: CompletableDeferred<Unit>? = synchronized(leaseLock) {
+                if (!unbindingInProgress) {
+                    activeOperationLeases++
+                    unbindRequestedWhenIdle = false
+                    null
+                } else {
+                    unbindDoneSignal
+                }
+            }
+            if (waitSignal == null) {
+                break
+            }
+            waitSignal.await()
         }
+
         return try {
             block()
         } finally {
@@ -336,7 +355,7 @@ object ShellExecutor {
     }
 
     private fun releaseOperationLease(appCtx: Context) {
-        val shouldUnbind = synchronized(leaseLock) {
+        val signalToRunUnbind: CompletableDeferred<Unit>? = synchronized(leaseLock) {
             if (activeOperationLeases > 0) {
                 activeOperationLeases--
             }
@@ -344,35 +363,59 @@ object ShellExecutor {
             val keepBound = isBackgroundServiceKeepingShizukuNeeded(appCtx)
             if (keepBound) {
                 unbindRequestedWhenIdle = false
-                false
-            } else if (idle && unbindRequestedWhenIdle) {
+                null
+            } else if (idle && unbindRequestedWhenIdle && !unbindingInProgress) {
                 unbindRequestedWhenIdle = false
-                true
+                unbindingInProgress = true
+                CompletableDeferred<Unit>().also { unbindDoneSignal = it }
             } else {
-                false
+                null
             }
         }
-        if (shouldUnbind) {
-            unbindShizukuService(appCtx)
+        if (signalToRunUnbind != null) {
+            launchProtectedUnbind(appCtx, signalToRunUnbind)
         }
     }
 
     fun requestUnbindWhenIdle(context: Context, forceKeepBound: Boolean) {
         val appCtx = context.applicationContext
-        val shouldUnbindNow = synchronized(leaseLock) {
+        val signalToRunUnbind: CompletableDeferred<Unit>? = synchronized(leaseLock) {
             if (forceKeepBound || isBackgroundServiceKeepingShizukuNeeded(appCtx)) {
                 unbindRequestedWhenIdle = false
-                false
+                null
             } else if (activeOperationLeases > 0) {
                 unbindRequestedWhenIdle = true
-                false
+                null
+            } else if (unbindingInProgress) {
+                null
             } else {
                 unbindRequestedWhenIdle = false
-                true
+                unbindingInProgress = true
+                CompletableDeferred<Unit>().also { unbindDoneSignal = it }
             }
         }
-        if (shouldUnbindNow) {
-            unbindShizukuService(appCtx)
+        if (signalToRunUnbind != null) {
+            launchProtectedUnbind(appCtx, signalToRunUnbind)
+        }
+    }
+
+    // Runs outside leaseLock (no Main-thread blocking) and serializes with getOrBindUserService via shizukuBindMutex.
+    // unbindingInProgress remains true for the entire duration so no lease can start until cleanup completes.
+    private fun launchProtectedUnbind(appCtx: Context, doneSignal: CompletableDeferred<Unit>) {
+        unbindScope.launch {
+            try {
+                shizukuBindMutex.withLock {
+                    performUnbindInternal()
+                }
+            } finally {
+                synchronized(leaseLock) {
+                    unbindingInProgress = false
+                    if (unbindDoneSignal === doneSignal) {
+                        unbindDoneSignal = null
+                    }
+                }
+                doneSignal.complete(Unit)
+            }
         }
     }
 
@@ -477,7 +520,12 @@ object ShellExecutor {
         return result.isExitSuccess && result.stdout.contains("uid=0")
     }
 
+    // Public entry point routes safely through lease-aware unbind protection
     fun unbindShizukuService(context: Context) {
+        requestUnbindWhenIdle(context, forceKeepBound = false)
+    }
+
+    private fun performUnbindInternal() {
         val args = activeServiceArgs ?: return
         try {
             if (isShizukuBinderAlive()) {
