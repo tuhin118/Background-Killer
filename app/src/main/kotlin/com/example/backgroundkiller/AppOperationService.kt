@@ -41,7 +41,10 @@ data class OperationUiState(
     val skippedCount: Int = 0,
     val failedCount: Int = 0,
     val privilegeLost: Boolean = false,
-    val statusMessage: String = ""
+    val statusMessage: String = "",
+    val lastOutcomeEventId: Long = 0L,
+    val lastOutcomeSuccess: Boolean = false,
+    val lastOutcomePackage: String = ""
 )
 
 class AppOperationService : Service() {
@@ -74,8 +77,6 @@ class AppOperationService : Service() {
             }
         }
 
-        // Single-pass LinkedHashMap deduplication keyed by exact case-sensitive packageName.
-        // Hard Blocklist / ProtectedPackages / FLAG_PERSISTENT run strictly BEFORE OEM Catalog matching.
         fun getEligibleFreezeCandidates(context: Context): List<FreezeCandidate> {
             val pm = context.packageManager
             val protected = ProtectedPackages.getProtectedPackages(context)
@@ -90,7 +91,6 @@ class AppOperationService : Service() {
                 val pkg = app.packageName ?: continue
                 if (deduped.containsKey(pkg)) continue
 
-                // Safety gates BEFORE catalog lookup
                 if (!ProtectedPackages.isValidPackageName(pkg)) continue
                 if (ProtectedPackages.isHardBlockedAlias(pkg)) continue
                 if (protected.contains(pkg)) continue
@@ -136,7 +136,6 @@ class AppOperationService : Service() {
             return getEligibleFreezeCandidates(context).map { it.appInfo }
         }
 
-        // Disable Apps retains existing user-app discovery with single-pass LinkedHashMap deduplication (no OEM Catalog)
         fun getEligibleDisableApps(context: Context): List<ApplicationInfo> {
             val pm = context.packageManager
             val protected = ProtectedPackages.getProtectedPackages(context)
@@ -168,8 +167,6 @@ class AppOperationService : Service() {
                 val isVisibleCandidate = launcherPackages.contains(pkg) || isManaged
                 if (!isUserApp || !isVisibleCandidate) continue
 
-                // Keep previously journaled managed apps visible for restoration;
-                // block protected/FLAG_PERSISTENT packages from becoming new Disable candidates
                 if (!isManaged) {
                     if (!ProtectedPackages.isValidPackageName(pkg)) continue
                     if (ProtectedPackages.isHardBlockedAlias(pkg)) continue
@@ -273,7 +270,6 @@ class AppOperationService : Service() {
             getSharedPreferences("FreezePrefs", Context.MODE_PRIVATE)
                 .getStringSet("freeze_whitelist", emptySet()) ?: emptySet()
         )
-        // Identical eligibility logic as Freeze UI
         val candidates = getEligibleFreezeCandidates(this).filter { !whitelist.contains(it.appInfo.packageName) }
 
         if (candidates.isEmpty()) {
@@ -531,6 +527,7 @@ class AppOperationService : Service() {
         var skipped = job.items.count { it.status == ItemOpStatus.SKIPPED }
         var failed = job.items.count { it.status == ItemOpStatus.FAILED }
         var privilegeLost = false
+        var outcomeEventSeq = _uiState.value.lastOutcomeEventId
 
         _uiState.value = OperationUiState(
             isRunning = true,
@@ -541,7 +538,10 @@ class AppOperationService : Service() {
             succeededCount = succeeded,
             skippedCount = skipped,
             failedCount = failed,
-            statusMessage = "Starting ${job.jobType.name}..."
+            statusMessage = "Starting ${job.jobType.name}...",
+            lastOutcomeEventId = outcomeEventSeq,
+            lastOutcomeSuccess = false,
+            lastOutcomePackage = ""
         )
 
         for (item in job.items) {
@@ -567,6 +567,7 @@ class AppOperationService : Service() {
             if (currentSnap.presence == PackagePresence.UNKNOWN) {
                 failed++
                 processed++
+                outcomeEventSeq++
                 val msg = "Package state unknown for ${item.packageName}: ${currentSnap.errorMessage}; ownership preserved"
                 OperationJournal.updateJobItemResult(
                     context = this,
@@ -578,7 +579,10 @@ class AppOperationService : Service() {
                 LogManager.addLog("> Failed: $msg")
                 _uiState.value = _uiState.value.copy(
                     processedCount = processed,
-                    failedCount = failed
+                    failedCount = failed,
+                    lastOutcomeEventId = outcomeEventSeq,
+                    lastOutcomeSuccess = false,
+                    lastOutcomePackage = item.packageName
                 )
                 continue
             }
@@ -586,6 +590,7 @@ class AppOperationService : Service() {
             if (currentSnap.presence == PackagePresence.NOT_INSTALLED) {
                 skipped++
                 processed++
+                outcomeEventSeq++
                 val isRestore = job.jobType == OperationType.RESTORE_FREEZE ||
                     job.jobType == OperationType.RESTORE_DISABLE
                 val msg = "Package not installed (uninstalled): ${item.packageName}"
@@ -600,7 +605,10 @@ class AppOperationService : Service() {
                 LogManager.addLog("> Skipped: $msg")
                 _uiState.value = _uiState.value.copy(
                     processedCount = processed,
-                    skippedCount = skipped
+                    skippedCount = skipped,
+                    lastOutcomeEventId = outcomeEventSeq,
+                    lastOutcomeSuccess = false,
+                    lastOutcomePackage = item.packageName
                 )
                 continue
             }
@@ -631,9 +639,13 @@ class AppOperationService : Service() {
                 )
                 succeeded++
                 processed++
+                outcomeEventSeq++
                 _uiState.value = _uiState.value.copy(
                     processedCount = processed,
-                    succeededCount = succeeded
+                    succeededCount = succeeded,
+                    lastOutcomeEventId = outcomeEventSeq,
+                    lastOutcomeSuccess = true,
+                    lastOutcomePackage = item.packageName
                 )
                 continue
             }
@@ -655,12 +667,21 @@ class AppOperationService : Service() {
 
             if (result.privilegeLost) {
                 privilegeLost = true
+                outcomeEventSeq++
                 OperationJournal.setJobStatus(this, job.jobId, JobStatus.PAUSED_NO_PRIVILEGE)
                 LogManager.addLog("> Privilege connection lost. Job paused safely.")
+                _uiState.value = _uiState.value.copy(
+                    lastOutcomeEventId = outcomeEventSeq,
+                    lastOutcomeSuccess = false,
+                    lastOutcomePackage = item.packageName
+                )
                 break
             }
 
             processed++
+            outcomeEventSeq++
+            var itemVerifiedSuccess = false
+
             if (result.stateUnknown) {
                 failed++
                 OperationJournal.updateJobItemResult(
@@ -695,6 +716,7 @@ class AppOperationService : Service() {
                 )
             } else if (result.success) {
                 succeeded++
+                itemVerifiedSuccess = true
                 OperationJournal.updateJobItemResult(
                     context = this,
                     jobId = job.jobId,
@@ -720,7 +742,10 @@ class AppOperationService : Service() {
                 processedCount = processed,
                 succeededCount = succeeded,
                 skippedCount = skipped,
-                failedCount = failed
+                failedCount = failed,
+                lastOutcomeEventId = outcomeEventSeq,
+                lastOutcomeSuccess = itemVerifiedSuccess,
+                lastOutcomePackage = item.packageName
             )
         }
 
