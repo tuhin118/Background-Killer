@@ -16,10 +16,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,8 +54,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,6 +72,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+
+private enum class DashboardCardIcon {
+    FREEZE_MASCOT,
+    DISABLE_PROHIBITED,
+    RAM_CLEANER,
+    THERMAL_BOOST,
+    AIM_TARGET,
+    TOOLBOX_START,
+    TOOLBOX_STOP
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -109,7 +129,6 @@ class MainActivity : ComponentActivity() {
         }
         val killerRunning = getSharedPreferences("ServiceState", Context.MODE_PRIVATE)
             .getBoolean("killer_running", false)
-        // Defers unbind safely if any ShellExecutor / Thermal operation lease is currently active
         ShellExecutor.requestUnbindWhenIdle(
             context = this,
             forceKeepBound = killerRunning || AppOperationService.isServiceRunning
@@ -275,11 +294,17 @@ fun MainApp(shizukuEventTick: Int) {
             OperationType.FREEZE, OperationType.RESTORE_FREEZE -> "freeze"
             OperationType.DISABLE, OperationType.RESTORE_DISABLE -> "disable"
         }
+        val jobLabel = when (job.jobType) {
+            OperationType.FREEZE -> "Freeze"
+            OperationType.DISABLE -> "Disable"
+            OperationType.RESTORE_FREEZE -> "Freeze Restore"
+            OperationType.RESTORE_DISABLE -> "Disable Restore"
+        }
         AlertDialog(
             onDismissRequest = { interruptedJob = null },
             title = {
                 Text(
-                    text = "Interrupted ${job.jobType.name} Detected",
+                    text = "Interrupted $jobLabel Detected",
                     color = palette.accentCyan,
                     fontFamily = palette.fontFamily,
                     fontWeight = FontWeight.Bold
@@ -678,10 +703,16 @@ fun MainDashboard(
     val versionName = remember { UpdateChecker.getCurrentVersion(context) }
 
     val privButtonText = when (privilegeStatus) {
-        PrivilegeStatus.ROOT_ACTIVE -> "ROOT ACCESS ACTIVE"
-        PrivilegeStatus.SHIZUKU_CONNECTED -> "SHIZUKU CONNECTED"
-        PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "GRANT SHIZUKU PERMISSION"
-        PrivilegeStatus.UNAVAILABLE -> "CHECK ROOT / CONNECT SHIZUKU"
+        PrivilegeStatus.ROOT_ACTIVE -> "Root Access Active"
+        PrivilegeStatus.SHIZUKU_CONNECTED -> "Shizuku Connected"
+        PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "Grant Shizuku Permission"
+        PrivilegeStatus.UNAVAILABLE -> "Check Root / Connect Shizuku"
+    }
+    val privStatusLabel = when (privilegeStatus) {
+        PrivilegeStatus.ROOT_ACTIVE -> "Privilege: Root"
+        PrivilegeStatus.SHIZUKU_CONNECTED -> "Privilege: Shizuku"
+        PrivilegeStatus.SHIZUKU_PERMISSION_REQUIRED -> "Privilege: Permission Required"
+        PrivilegeStatus.UNAVAILABLE -> "Privilege: Unavailable"
     }
     val privButtonColor = when (privilegeStatus) {
         PrivilegeStatus.ROOT_ACTIVE -> palette.accentGreen
@@ -728,7 +759,7 @@ fun MainDashboard(
                     .background(palette.surface, RoundedCornerShape(palette.cardCorner))
                     .border(1.dp, palette.accentCyan.copy(alpha = 0.7f), RoundedCornerShape(palette.cardCorner))
                     .clickable { onNavigateToSettings() }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -749,18 +780,19 @@ fun MainDashboard(
                     .fillMaxWidth()
                     .background(palette.surfaceAlt, RoundedCornerShape(6.dp))
                     .border(1.dp, palette.borderSubtle, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Mode: Developer",
+                    text = "Profile: Developer HUD",
                     color = palette.accentPurple,
                     fontFamily = palette.fontFamily,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Privilege: ${privilegeStatus.name}",
+                    text = privStatusLabel,
                     color = privButtonColor,
                     fontFamily = palette.fontFamily,
                     fontSize = 10.sp,
@@ -796,15 +828,15 @@ fun MainDashboard(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             DashboardCard(
-                title = "FREEZE APPS",
-                icon = "🧊",
+                title = "Freeze Apps",
+                iconType = DashboardCardIcon.FREEZE_MASCOT,
                 color = palette.accentCyan,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToFreeze
             )
             DashboardCard(
-                title = "DISABLE APPS",
-                icon = "🚫",
+                title = "Disable Apps",
+                iconType = DashboardCardIcon.DISABLE_PROHIBITED,
                 color = palette.accentRed,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToDisable
@@ -815,15 +847,15 @@ fun MainDashboard(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             DashboardCard(
-                title = "RAM CLEANER",
-                icon = "🧹",
+                title = "RAM Cleaner",
+                iconType = DashboardCardIcon.RAM_CLEANER,
                 color = palette.accentGreen,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToSelector
             )
             DashboardCard(
-                title = "FPS BOOST",
-                icon = "🔥",
+                title = "Thermal & Game",
+                iconType = DashboardCardIcon.THERMAL_BOOST,
                 color = palette.accentOrange,
                 modifier = Modifier.weight(1f),
                 onClick = onNavigateToFps
@@ -833,8 +865,8 @@ fun MainDashboard(
         Spacer(modifier = Modifier.height(10.dp))
 
         DashboardCard(
-            title = "AIM SETTINGS",
-            icon = "🎯",
+            title = "Aim Settings",
+            iconType = DashboardCardIcon.AIM_TARGET,
             color = palette.accentPurple,
             modifier = Modifier.fillMaxWidth(),
             onClick = onNavigateToCrosshair
@@ -844,8 +876,8 @@ fun MainDashboard(
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             DashboardCard(
-                title = "START TOOLBOX",
-                icon = "⚙️",
+                title = "Start Toolbox",
+                iconType = DashboardCardIcon.TOOLBOX_START,
                 color = palette.accentBlue,
                 modifier = Modifier.weight(1f),
                 onClick = {
@@ -877,8 +909,8 @@ fun MainDashboard(
                 }
             )
             DashboardCard(
-                title = "STOP TOOLBOX",
-                icon = "🛑",
+                title = "Stop Toolbox",
+                iconType = DashboardCardIcon.TOOLBOX_STOP,
                 color = palette.accentRed,
                 modifier = Modifier.weight(1f),
                 onClick = {
@@ -905,9 +937,9 @@ fun MainDashboard(
 }
 
 @Composable
-fun DashboardCard(
+private fun DashboardCard(
     title: String,
-    icon: String,
+    iconType: DashboardCardIcon,
     color: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -928,8 +960,8 @@ fun DashboardCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Text(text = icon, fontSize = 24.sp)
-            Spacer(modifier = Modifier.height(6.dp))
+            DashboardVectorIcon(iconType = iconType, tint = color)
+            Spacer(modifier = Modifier.height(7.dp))
             Text(
                 text = title,
                 color = color,
@@ -940,6 +972,106 @@ fun DashboardCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun DashboardVectorIcon(
+    iconType: DashboardCardIcon,
+    tint: Color
+) {
+    if (iconType == DashboardCardIcon.FREEZE_MASCOT) {
+        Image(
+            painter = painterResource(id = R.drawable.ic_freeze_mascot),
+            contentDescription = "Freeze Apps",
+            modifier = Modifier.size(32.dp)
+        )
+        return
+    }
+
+    // Zero-allocation primitive Canvas vectors replace emoji clutter consistently across all ROMs
+    Box(
+        modifier = Modifier.size(28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val cx = w / 2f
+            val cy = h / 2f
+            val strokeW = 2.dp.toPx()
+
+            when (iconType) {
+                DashboardCardIcon.DISABLE_PROHIBITED -> {
+                    val r = (w.coerceAtMost(h) / 2f) - strokeW
+                    drawCircle(color = tint, radius = r, center = Offset(cx, cy), style = Stroke(width = strokeW))
+                    val offset = r * 0.65f
+                    drawLine(
+                        color = tint,
+                        start = Offset(cx - offset, cy - offset),
+                        end = Offset(cx + offset, cy + offset),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round
+                    )
+                }
+                DashboardCardIcon.RAM_CLEANER -> {
+                    val boxSize = w * 0.56f
+                    val left = cx - boxSize / 2f
+                    val top = cy - boxSize / 2f
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(left, top),
+                        size = Size(boxSize, boxSize),
+                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                        style = Stroke(width = strokeW)
+                    )
+                    val pinLen = 3.dp.toPx()
+                    drawLine(tint, Offset(cx - 4.dp.toPx(), top - pinLen), Offset(cx - 4.dp.toPx(), top), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx + 4.dp.toPx(), top - pinLen), Offset(cx + 4.dp.toPx(), top), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx - 4.dp.toPx(), top + boxSize), Offset(cx - 4.dp.toPx(), top + boxSize + pinLen), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx + 4.dp.toPx(), top + boxSize), Offset(cx + 4.dp.toPx(), top + boxSize + pinLen), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx - 3.dp.toPx(), cy), Offset(cx + 3.dp.toPx(), cy), strokeW, StrokeCap.Round)
+                }
+                DashboardCardIcon.THERMAL_BOOST -> {
+                    val r = (w.coerceAtMost(h) / 2f) - strokeW
+                    drawCircle(color = tint.copy(alpha = 0.3f), radius = r, center = Offset(cx, cy), style = Stroke(width = 1.4.dp.toPx()))
+                    drawLine(tint, Offset(cx + 2.dp.toPx(), cy - r * 0.65f), Offset(cx - 3.5.dp.toPx(), cy + 1.dp.toPx()), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx - 3.5.dp.toPx(), cy + 1.dp.toPx()), Offset(cx + 2.5.dp.toPx(), cy + 1.dp.toPx()), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx + 2.5.dp.toPx(), cy + 1.dp.toPx()), Offset(cx - 2.dp.toPx(), cy + r * 0.65f), strokeW, StrokeCap.Round)
+                }
+                DashboardCardIcon.AIM_TARGET -> {
+                    val r = (w.coerceAtMost(h) / 2f) - strokeW
+                    drawCircle(color = tint, radius = r * 0.8f, center = Offset(cx, cy), style = Stroke(width = strokeW))
+                    drawCircle(color = tint, radius = 2.dp.toPx(), center = Offset(cx, cy))
+                    drawLine(tint, Offset(cx, cy - r), Offset(cx, cy - r * 0.45f), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx, cy + r * 0.45f), Offset(cx, cy + r), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx - r, cy), Offset(cx - r * 0.45f, cy), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx + r * 0.45f, cy), Offset(cx + r, cy), strokeW, StrokeCap.Round)
+                }
+                DashboardCardIcon.TOOLBOX_START -> {
+                    val r = (w.coerceAtMost(h) / 2f) - 3.dp.toPx()
+                    drawCircle(color = tint, radius = r, center = Offset(cx, cy), style = Stroke(width = strokeW))
+                    drawCircle(color = tint, radius = r * 0.35f, center = Offset(cx, cy), style = Stroke(width = strokeW))
+                    val tooth = 2.5.dp.toPx()
+                    drawLine(tint, Offset(cx, cy - r - tooth), Offset(cx, cy - r), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx, cy + r), Offset(cx, cy + r + tooth), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx - r - tooth, cy), Offset(cx - r, cy), strokeW, StrokeCap.Round)
+                    drawLine(tint, Offset(cx + r, cy), Offset(cx + r + tooth, cy), strokeW, StrokeCap.Round)
+                }
+                DashboardCardIcon.TOOLBOX_STOP -> {
+                    val r = (w.coerceAtMost(h) / 2f) - strokeW
+                    drawCircle(color = tint, radius = r, center = Offset(cx, cy), style = Stroke(width = strokeW))
+                    val sq = r * 0.72f
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(cx - sq / 2f, cy - sq / 2f),
+                        size = Size(sq, sq),
+                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                    )
+                }
+                DashboardCardIcon.FREEZE_MASCOT -> {}
+            }
         }
     }
 }
