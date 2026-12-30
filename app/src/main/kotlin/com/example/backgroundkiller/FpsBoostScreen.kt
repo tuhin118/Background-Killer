@@ -2,7 +2,11 @@ package com.example.backgroundkiller
 
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,7 +26,10 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -32,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -42,6 +50,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +64,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
+private data class GameHudState(
+    val item: SelectorAppItem,
+    val actionResult: ThermalActionResult,
+    val telemetry: GameTelemetrySnapshot,
+    val isRefreshingTelemetry: Boolean = false
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FpsBoostScreen(onBack: () -> Unit) {
@@ -60,9 +79,7 @@ fun FpsBoostScreen(onBack: () -> Unit) {
     val palette = LocalAppPalette.current
 
     var privilegeStatus by remember { mutableStateOf(PrivilegeStatus.UNAVAILABLE) }
-    var globalInfo by remember {
-        mutableStateOf<GlobalOemInfo?>(null)
-    }
+    var globalInfo by remember { mutableStateOf<GlobalOemInfo?>(null) }
     var gamesList by remember { mutableStateOf<List<SelectorAppItem>>(emptyList()) }
     var moreAppsList by remember { mutableStateOf<List<SelectorAppItem>>(emptyList()) }
 
@@ -72,6 +89,7 @@ fun FpsBoostScreen(onBack: () -> Unit) {
     var globalCardExpanded by remember { mutableStateOf(true) }
     var lastGlobalResult by remember { mutableStateOf<ThermalActionResult?>(null) }
     var lastGameResult by remember { mutableStateOf<ThermalActionResult?>(null) }
+    var activeHudState by remember { mutableStateOf<GameHudState?>(null) }
 
     val coordinatorRecords by ThermalPolicyCoordinator.records.collectAsState()
     val activeGameCount = remember(coordinatorRecords) {
@@ -125,6 +143,36 @@ fun FpsBoostScreen(onBack: () -> Unit) {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    activeHudState?.let { hud ->
+        GameBoosterHudDialog(
+            hudState = hud,
+            onRefreshTelemetry = {
+                if (!hud.isRefreshingTelemetry) {
+                    activeHudState = hud.copy(isRefreshingTelemetry = true)
+                    scope.launch {
+                        val updatedSnap = try {
+                            GameTelemetryReader.readTelemetry(
+                                context = context,
+                                targetPackage = hud.item.packageName,
+                                forceRefresh = false
+                            )
+                        } catch (_: Throwable) {
+                            GameTelemetrySnapshot("N/A", "N/A", "N/A", "Telemetry read error", 0L)
+                        }
+                        val latest = activeHudState
+                        if (latest != null && latest.item.packageName == hud.item.packageName) {
+                            activeHudState = latest.copy(
+                                telemetry = updatedSnap,
+                                isRefreshingTelemetry = false
+                            )
+                        }
+                    }
+                }
+            },
+            onClose = { activeHudState = null }
+        )
     }
 
     Column(
@@ -208,7 +256,7 @@ fun FpsBoostScreen(onBack: () -> Unit) {
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Section 1: Global OEM Freeze Card (Collapsible for small screens)
+        // Section 1: Global OEM Freeze Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = palette.surface),
@@ -515,10 +563,34 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                             scope.launch {
                                 val res = ThermalPolicyEngine.boostGame(context, item)
                                 lastGameResult = res
-                                if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
-                                    handlePermissionPromptIfNeeded()
+
+                                // Telemetry failure must never break or override Boost operation handling
+                                if (res.outcome == ThermalOutcome.SUCCESSFUL) {
+                                    val snap = try {
+                                        GameTelemetryReader.readTelemetry(
+                                            context = context,
+                                            targetPackage = item.packageName,
+                                            forceRefresh = false
+                                        )
+                                    } catch (_: Throwable) {
+                                        GameTelemetrySnapshot("N/A", "N/A", "N/A", "Telemetry unavailable", 0L)
+                                    }
+                                    activeHudState = GameHudState(
+                                        item = item.copy(isBoostedByApp = true, currentModeLabel = "Boost Active (performance)"),
+                                        actionResult = res,
+                                        telemetry = snap
+                                    )
+                                } else {
+                                    if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
+                                        handlePermissionPromptIfNeeded()
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "${res.outcome.label}: ${res.message}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
-                                Toast.makeText(context, "${res.outcome.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+
                                 reloadAllState()
                                 isBusy = false
                             }
@@ -531,7 +603,11 @@ fun FpsBoostScreen(onBack: () -> Unit) {
                                 if (res.outcome == ThermalOutcome.PERMISSION_REQUIRED) {
                                     handlePermissionPromptIfNeeded()
                                 }
-                                Toast.makeText(context, "${res.outcome.label}: ${res.message}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(
+                                    context,
+                                    "${res.outcome.label}: ${res.message}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                                 reloadAllState()
                                 isBusy = false
                             }
@@ -542,6 +618,204 @@ fun FpsBoostScreen(onBack: () -> Unit) {
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun GameBoosterHudDialog(
+    hudState: GameHudState,
+    onRefreshTelemetry: () -> Unit,
+    onClose: () -> Unit
+) {
+    val palette = LocalAppPalette.current
+    val radarProgress = remember { Animatable(0f) }
+
+    // Bounded finite 1.7-second Radar/Pulse animation (no infinite redraws, no blur/particles)
+    LaunchedEffect(hudState.item.packageName) {
+        radarProgress.snapTo(0f)
+        radarProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 1700, easing = LinearEasing)
+        )
+    }
+
+    val isScanComplete = radarProgress.value >= 0.99f
+    val cachedIcon = rememberCachedAppIcon(hudState.item.packageName)
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = {
+            Column {
+                Text(
+                    text = if (isScanComplete) "Performance Mode Verified" else "Applying Game Boost HUD",
+                    color = palette.accentGreen,
+                    fontFamily = palette.fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+                Text(
+                    text = hudState.item.label,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier.size(128.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val p = radarProgress.value.coerceIn(0f, 1f)
+                        val cx = size.width / 2f
+                        val cy = size.height / 2f
+                        val maxRadius = (size.minDimension / 2f) - 4.dp.toPx()
+
+                        // Static radar rings
+                        val ringStroke = Stroke(width = 1.2.dp.toPx())
+                        drawCircle(palette.borderSubtle, radius = maxRadius, center = Offset(cx, cy), style = ringStroke)
+                        drawCircle(palette.borderSubtle.copy(alpha = 0.7f), radius = maxRadius * 0.66f, center = Offset(cx, cy), style = ringStroke)
+                        drawCircle(palette.borderSubtle.copy(alpha = 0.5f), radius = maxRadius * 0.33f, center = Offset(cx, cy), style = ringStroke)
+
+                        // Crosshair grid lines
+                        drawLine(palette.borderSubtle.copy(alpha = 0.5f), Offset(cx - maxRadius, cy), Offset(cx + maxRadius, cy), strokeWidth = 1.dp.toPx())
+                        drawLine(palette.borderSubtle.copy(alpha = 0.5f), Offset(cx, cy - maxRadius), Offset(cx, cy + maxRadius), strokeWidth = 1.dp.toPx())
+
+                        if (p < 0.99f) {
+                            // Expanding pulse ring (2 pulses during 1.7s)
+                            val pulseFraction = (p * 2f) % 1f
+                            val pulseRadius = maxRadius * (0.28f + 0.72f * pulseFraction)
+                            drawCircle(
+                                color = palette.accentCyan.copy(alpha = (1f - pulseFraction) * 0.7f),
+                                radius = pulseRadius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+
+                            // Rotating radar sweep arc
+                            val sweepStart = (p * 720f) - 90f
+                            drawArc(
+                                color = palette.accentGreen.copy(alpha = 0.45f),
+                                startAngle = sweepStart,
+                                sweepAngle = 60f,
+                                useCenter = true,
+                                topLeft = Offset(cx - maxRadius, cy - maxRadius),
+                                size = Size(maxRadius * 2f, maxRadius * 2f)
+                            )
+                        } else {
+                            // Settled verified outer indicator ring
+                            drawCircle(
+                                color = palette.accentGreen.copy(alpha = 0.85f),
+                                radius = maxRadius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+
+                    Image(
+                        bitmap = cachedIcon,
+                        contentDescription = null,
+                        modifier = Modifier.size(46.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = hudState.actionResult.message,
+                    color = palette.accentGreen,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Honest Telemetry Readout (RAM, Battery Temp, SurfaceFlinger Interval FPS or N/A)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceAlt, RoundedCornerShape(palette.cardCorner))
+                        .border(1.dp, palette.borderSubtle, RoundedCornerShape(palette.cardCorner))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TelemetryRow(label = "RAM", value = hudState.telemetry.ramText)
+                    TelemetryRow(label = "Battery Temp", value = hudState.telemetry.batteryTempText)
+                    TelemetryRow(
+                        label = "SurfaceFlinger FPS",
+                        value = hudState.telemetry.fpsText,
+                        highlight = hudState.telemetry.fpsText != "N/A"
+                    )
+                    Text(
+                        text = hudState.telemetry.fpsDetail,
+                        color = palette.textSecondary,
+                        fontFamily = palette.fontFamily,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onClose,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentGreen)
+            ) {
+                Text("Done", color = palette.onAccentGreen, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !hudState.isRefreshingTelemetry,
+                onClick = onRefreshTelemetry
+            ) {
+                Text(
+                    text = if (hudState.isRefreshingTelemetry) "Reading..." else "Refresh Stats",
+                    color = palette.accentCyan
+                )
+            }
+        },
+        containerColor = palette.surface
+    )
+}
+
+@Composable
+private fun TelemetryRow(
+    label: String,
+    value: String,
+    highlight: Boolean = false
+) {
+    val palette = LocalAppPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = palette.textSecondary,
+            fontFamily = palette.fontFamily,
+            fontSize = 11.sp
+        )
+        Text(
+            text = value,
+            color = if (highlight) palette.accentGreen else palette.textPrimary,
+            fontFamily = palette.fontFamily,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
