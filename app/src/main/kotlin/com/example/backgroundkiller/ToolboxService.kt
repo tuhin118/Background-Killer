@@ -40,6 +40,19 @@ class ToolboxService : Service() {
         private const val NOTIFICATION_ID = 3
     }
 
+    private data class OverlayThemeColors(
+        val panelBg: Int,
+        val cardBg: Int,
+        val border: Int,
+        val textPrimary: Int,
+        val textSecondary: Int,
+        val accentGreen: Int,
+        val accentCyan: Int,
+        val accentRed: Int,
+        val fontScale: Float,
+        val typeface: Typeface
+    )
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var windowManager: WindowManager
     private var floatingIcon: TextView? = null
@@ -52,17 +65,12 @@ class ToolboxService : Service() {
     private var initialTouchY = 0f
     private var isDragging = false
 
-    private val bgColor = Color.parseColor("#F00A0A0A")
-    private val cardColor = Color.parseColor("#1A1A1A")
-    private val neonGreen = Color.parseColor("#39FF14")
-    private val neonCyan = Color.parseColor("#00FFFF")
-    private val neonRed = Color.parseColor("#FF3131")
-
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
         ShellExecutor.init(this)
+        SettingsRepository.init(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -86,10 +94,66 @@ class ToolboxService : Service() {
         return START_STICKY
     }
 
-    private fun getRoundedBackground(color: Int, radius: Float): GradientDrawable {
+    private fun currentOverlayTheme(): OverlayThemeColors {
+        SettingsRepository.init(this)
+        val settings = SettingsRepository.state.value
+        val scale = settings.fontScale.scale
+        return when (settings.themeMode) {
+            AppThemeMode.DEVELOPER -> OverlayThemeColors(
+                panelBg = Color.parseColor("#F0060913"),
+                cardBg = Color.parseColor("#FF0D1322"),
+                border = Color.parseColor("#FF1E293B"),
+                textPrimary = Color.parseColor("#FFE6F1FF"),
+                textSecondary = Color.parseColor("#FF94A3B8"),
+                accentGreen = Color.parseColor("#FF39FF14"),
+                accentCyan = Color.parseColor("#FF00FFFF"),
+                accentRed = Color.parseColor("#FFFF3131"),
+                fontScale = scale,
+                typeface = Typeface.MONOSPACE
+            )
+            AppThemeMode.DARK -> OverlayThemeColors(
+                panelBg = Color.parseColor("#F0121212"),
+                cardBg = Color.parseColor("#FF1E1E1E"),
+                border = Color.parseColor("#FF323232"),
+                textPrimary = Color.parseColor("#FFECECEC"),
+                textSecondary = Color.parseColor("#FFA8A8A8"),
+                accentGreen = Color.parseColor("#FF4ADE80"),
+                accentCyan = Color.parseColor("#FF38BDF8"),
+                accentRed = Color.parseColor("#FFF87171"),
+                fontScale = scale,
+                typeface = Typeface.SANS_SERIF
+            )
+            AppThemeMode.LIGHT -> OverlayThemeColors(
+                panelBg = Color.parseColor("#F5F4F6F9"),
+                cardBg = Color.parseColor("#FFFFFFFF"),
+                border = Color.parseColor("#FFCBD5E1"),
+                textPrimary = Color.parseColor("#FF111827"),
+                textSecondary = Color.parseColor("#FF4B5563"),
+                accentGreen = Color.parseColor("#FF15803D"),
+                accentCyan = Color.parseColor("#FF0369A1"),
+                accentRed = Color.parseColor("#FFDC2626"),
+                fontScale = scale,
+                typeface = Typeface.SANS_SERIF
+            )
+        }
+    }
+
+    private fun scaledSp(baseSp: Float, fontScale: Float): Float {
+        return (baseSp * fontScale).coerceIn(9f, 20f)
+    }
+
+    private fun getRoundedBackground(
+        color: Int,
+        radiusPx: Float,
+        strokeColor: Int? = null,
+        strokeWidthPx: Int = 0
+    ): GradientDrawable {
         return GradientDrawable().apply {
             setColor(color)
-            cornerRadius = radius
+            cornerRadius = radiusPx
+            if (strokeColor != null && strokeWidthPx > 0) {
+                setStroke(strokeWidthPx, strokeColor)
+            }
         }
     }
 
@@ -112,17 +176,29 @@ class ToolboxService : Service() {
         return dpToPx(preferredDp).coerceAtMost(maxAllowed).coerceAtLeast(dpToPx(220f))
     }
 
+    private fun applyFloatingIconStyle(icon: TextView, theme: OverlayThemeColors) {
+        icon.setTextColor(theme.accentGreen)
+        icon.textSize = scaledSp(12f, theme.fontScale)
+        icon.setTypeface(theme.typeface, Typeface.BOLD)
+        icon.background = getRoundedBackground(
+            color = theme.panelBg,
+            radiusPx = dpToPx(22f).toFloat(),
+            strokeColor = theme.accentGreen,
+            strokeWidthPx = dpToPx(1.2f).coerceAtLeast(1)
+        )
+    }
+
     private fun createFloatingIcon(): Boolean {
+        val theme = currentOverlayTheme()
         val icon = TextView(this).apply {
-            text = "⚙️"
-            textSize = 18f
-            setTextColor(neonGreen)
-            background = getRoundedBackground(Color.parseColor("#E6000000"), dpToPx(24f).toFloat())
-            val padH = dpToPx(10f)
-            val padV = dpToPx(8f)
+            text = "TB"
+            contentDescription = "Gaming Toolbox"
+            gravity = Gravity.CENTER
+            val padH = dpToPx(11f)
+            val padV = dpToPx(9f)
             setPadding(padH, padV, padH, padV)
-            setTypeface(Typeface.DEFAULT_BOLD)
         }
+        applyFloatingIconStyle(icon, theme)
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -168,7 +244,12 @@ class ToolboxService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (!isDragging) {
-                        if (menuRootView != null) closeMenu() else openToolboxMenu()
+                        if (menuRootView != null) {
+                            closeMenu()
+                        } else {
+                            applyFloatingIconStyle(icon, currentOverlayTheme())
+                            openToolboxMenu()
+                        }
                     }
                     true
                 }
@@ -188,17 +269,18 @@ class ToolboxService : Service() {
         }
     }
 
-    private fun formatGlobalButtonState(info: GlobalOemInfo): Pair<String, Int> {
+    private fun formatGlobalButtonState(info: GlobalOemInfo, theme: OverlayThemeColors): Pair<String, Int> {
         return when {
-            !info.isSupported -> Pair("GLOBAL FREEZE: UNSUPPORTED", neonRed)
-            info.isCurrentlySuspended && info.isOwnedByApp -> Pair("GLOBAL FREEZE: ON", neonGreen)
-            info.isCurrentlySuspended -> Pair("GLOBAL FREEZE: EXTERNAL", neonCyan)
-            else -> Pair("GLOBAL FREEZE: OFF", neonCyan)
+            !info.isSupported -> Pair("Global Freeze: Unsupported", theme.accentRed)
+            info.isCurrentlySuspended && info.isOwnedByApp -> Pair("Global Freeze: On", theme.accentGreen)
+            info.isCurrentlySuspended -> Pair("Global Freeze: External", theme.accentCyan)
+            else -> Pair("Global Freeze: Off", theme.accentCyan)
         }
     }
 
     private fun openToolboxMenu() {
         if (menuRootView != null || !Settings.canDrawOverlays(this)) return
+        val theme = currentOverlayTheme()
 
         val rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#40000000"))
@@ -208,14 +290,19 @@ class ToolboxService : Service() {
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = getRoundedBackground(bgColor, dpToPx(12f).toFloat())
+            background = getRoundedBackground(
+                color = theme.panelBg,
+                radiusPx = dpToPx(12f).toFloat(),
+                strokeColor = theme.border,
+                strokeWidthPx = dpToPx(1f).coerceAtLeast(1)
+            )
             val pad = dpToPx(14f)
             setPadding(pad, pad, pad, pad)
             isClickable = true
         }
 
         val panelParams = FrameLayout.LayoutParams(
-            getPanelWidthPx(250f),
+            getPanelWidthPx(260f),
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.CENTER
@@ -223,22 +310,22 @@ class ToolboxService : Service() {
         panel.layoutParams = panelParams
 
         val headerTitle = TextView(this).apply {
-            text = "GAMING TOOLBOX"
-            setTextColor(neonGreen)
-            textSize = 12f
-            setTypeface(Typeface.DEFAULT_BOLD)
+            text = "Gaming Toolbox"
+            setTextColor(theme.accentGreen)
+            textSize = scaledSp(13f, theme.fontScale)
+            setTypeface(theme.typeface, Typeface.BOLD)
             setPadding(0, 0, 0, dpToPx(6f))
         }
         panel.addView(headerTitle)
 
-        val aimBtn = createMenuButton("Aim Settings", neonGreen)
+        val aimBtn = createMenuButton("Aim Settings", theme.accentGreen, theme)
         aimBtn.setOnClickListener {
             closeMenu()
             openAimSettingsMenu()
         }
         panel.addView(aimBtn)
 
-        val moveAimBtn = createMenuButton("Move Aim Position", neonCyan)
+        val moveAimBtn = createMenuButton("Move Aim Position", theme.accentCyan, theme)
         moveAimBtn.setOnClickListener {
             try {
                 val intent = Intent(this, CrosshairMoverService::class.java)
@@ -254,18 +341,19 @@ class ToolboxService : Service() {
         panel.addView(moveAimBtn)
 
         val initialInfo = ThermalPolicyEngine.inspectGlobalOemState(this)
-        val (initialLabel, initialColor) = formatGlobalButtonState(initialInfo)
-        val globalFreezeBtn = createMenuButton(initialLabel, initialColor)
+        val (initialLabel, initialColor) = formatGlobalButtonState(initialInfo, theme)
+        val globalFreezeBtn = createMenuButton(initialLabel, initialColor, theme)
         var toggleRunning = false
 
         globalFreezeBtn.setOnClickListener {
             if (toggleRunning) return@setOnClickListener
             toggleRunning = true
-            globalFreezeBtn.text = "GLOBAL FREEZE: WORKING..."
+            globalFreezeBtn.text = "Global Freeze: Working..."
             serviceScope.launch {
                 val res = ThermalPolicyEngine.toggleGlobalOemFreeze(this@ToolboxService)
+                val latestTheme = currentOverlayTheme()
                 val updatedInfo = ThermalPolicyEngine.inspectGlobalOemState(this@ToolboxService)
-                val (newLabel, newColor) = formatGlobalButtonState(updatedInfo)
+                val (newLabel, newColor) = formatGlobalButtonState(updatedInfo, latestTheme)
                 globalFreezeBtn.text = newLabel
                 globalFreezeBtn.setTextColor(newColor)
                 Toast.makeText(
@@ -278,7 +366,7 @@ class ToolboxService : Service() {
         }
         panel.addView(globalFreezeBtn)
 
-        val closeBtn = createMenuButton("Close Menu", neonRed)
+        val closeBtn = createMenuButton("Close Menu", theme.accentRed, theme)
         closeBtn.setOnClickListener { closeMenu() }
         panel.addView(closeBtn)
 
@@ -308,6 +396,7 @@ class ToolboxService : Service() {
 
     private fun openAimSettingsMenu() {
         if (menuRootView != null || !Settings.canDrawOverlays(this)) return
+        val theme = currentOverlayTheme()
 
         val rootView = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#80000000"))
@@ -317,14 +406,19 @@ class ToolboxService : Service() {
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = getRoundedBackground(bgColor, dpToPx(12f).toFloat())
+            background = getRoundedBackground(
+                color = theme.panelBg,
+                radiusPx = dpToPx(12f).toFloat(),
+                strokeColor = theme.border,
+                strokeWidthPx = dpToPx(1f).coerceAtLeast(1)
+            )
             val pad = dpToPx(14f)
             setPadding(pad, pad, pad, pad)
             isClickable = true
         }
 
         val panelParams = FrameLayout.LayoutParams(
-            getPanelWidthPx(280f),
+            getPanelWidthPx(290f),
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.CENTER
@@ -336,24 +430,25 @@ class ToolboxService : Service() {
         var currentOpacity = sharedPref.getFloat("crosshair_opacity", 1.0f).coerceIn(0.2f, 1.0f)
 
         val headerTitle = TextView(this).apply {
-            text = "AIM CUSTOMIZER"
-            setTextColor(neonCyan)
-            textSize = 12f
-            setTypeface(Typeface.DEFAULT_BOLD)
+            text = "Aim Customizer"
+            setTextColor(theme.accentCyan)
+            textSize = scaledSp(13f, theme.fontScale)
+            setTypeface(theme.typeface, Typeface.BOLD)
             setPadding(0, 0, 0, dpToPx(6f))
         }
         panel.addView(headerTitle)
 
         val isAimRunning = isCrosshairRunning()
         val globalBtn = createMenuButton(
-            if (isAimRunning) "Global Aim: ON" else "Global Aim: OFF",
-            if (isAimRunning) neonGreen else neonRed
+            if (isAimRunning) "Global Aim: On" else "Global Aim: Off",
+            if (isAimRunning) theme.accentGreen else theme.accentRed,
+            theme
         )
         globalBtn.setOnClickListener {
             if (isCrosshairRunning()) {
                 stopService(Intent(this, CrosshairService::class.java))
-                globalBtn.text = "Global Aim: OFF"
-                globalBtn.setTextColor(neonRed)
+                globalBtn.text = "Global Aim: Off"
+                globalBtn.setTextColor(theme.accentRed)
             } else {
                 try {
                     val startIntent = Intent(this, CrosshairService::class.java)
@@ -362,8 +457,8 @@ class ToolboxService : Service() {
                     } else {
                         startService(startIntent)
                     }
-                    globalBtn.text = "Global Aim: ON"
-                    globalBtn.setTextColor(neonGreen)
+                    globalBtn.text = "Global Aim: On"
+                    globalBtn.setTextColor(theme.accentGreen)
                 } catch (_: Throwable) {
                 }
             }
@@ -372,8 +467,9 @@ class ToolboxService : Service() {
 
         val sizeLabel = TextView(this).apply {
             text = "Size: ${(currentSize * 100).toInt()}%"
-            setTextColor(Color.WHITE)
-            textSize = 11f
+            setTextColor(theme.textPrimary)
+            textSize = scaledSp(11f, theme.fontScale)
+            setTypeface(theme.typeface, Typeface.NORMAL)
             setPadding(0, dpToPx(8f), 0, 0)
         }
         panel.addView(sizeLabel)
@@ -399,8 +495,9 @@ class ToolboxService : Service() {
 
         val opLabel = TextView(this).apply {
             text = "Opacity: ${(currentOpacity * 100).toInt()}%"
-            setTextColor(Color.WHITE)
-            textSize = 11f
+            setTextColor(theme.textPrimary)
+            textSize = scaledSp(11f, theme.fontScale)
+            setTypeface(theme.typeface, Typeface.NORMAL)
             setPadding(0, dpToPx(8f), 0, 0)
         }
         panel.addView(opLabel)
@@ -424,7 +521,7 @@ class ToolboxService : Service() {
         }
         panel.addView(opSeekBar)
 
-        val closeBtn = createMenuButton("Apply & Close", neonGreen)
+        val closeBtn = createMenuButton("Apply & Close", theme.accentGreen, theme)
         closeBtn.setOnClickListener {
             sharedPref.edit()
                 .putFloat("crosshair_size", currentSize)
@@ -471,15 +568,24 @@ class ToolboxService : Service() {
         }
     }
 
-    private fun createMenuButton(text: String, textColor: Int): TextView {
+    private fun createMenuButton(
+        text: String,
+        textColor: Int,
+        theme: OverlayThemeColors
+    ): TextView {
         val btn = TextView(this).apply {
             this.text = text
             setTextColor(textColor)
-            textSize = 11f
-            setTypeface(Typeface.DEFAULT_BOLD)
+            textSize = scaledSp(11.5f, theme.fontScale)
+            setTypeface(theme.typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dpToPx(10f), dpToPx(8f), dpToPx(10f), dpToPx(8f))
-            background = getRoundedBackground(cardColor, dpToPx(6f).toFloat())
+            setPadding(dpToPx(10f), dpToPx(9f), dpToPx(10f), dpToPx(9f))
+            background = getRoundedBackground(
+                color = theme.cardBg,
+                radiusPx = dpToPx(6f).toFloat(),
+                strokeColor = theme.border,
+                strokeWidthPx = dpToPx(1f).coerceAtLeast(1)
+            )
         }
 
         val params = LinearLayout.LayoutParams(
